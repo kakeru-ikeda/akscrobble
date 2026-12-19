@@ -22,7 +22,7 @@ public final class Prefs {
     public static final String SERVICE_ENABLED = "service_enabled";
     public static final String REMOTE_ENABLED = "remote_enabled";
     public static final String REMOTE_PORT = "remote_port";
-    public static final String REMOTE_TOKEN = "remote_token";
+    public static final String REMOTE_CLIENTS = "remote_clients";
     public static final String LANGUAGE = "language";
     public static final String LAST_SENT_AT = "last_sent_at";
     public static final String SETUP_DISMISSED = "setup_dismissed";

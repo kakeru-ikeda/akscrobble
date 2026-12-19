@@ -36,6 +36,10 @@
             android:exported="false"
             android:label="Settings" />
         <activity
+            android:name="com.akscrobble.RemoteActivity"
+            android:exported="false"
+            android:label="Remote" />
+        <activity
             android:name="com.akscrobble.AuthActivity"
             android:exported="false"
             android:label="Last.fm Authentication" />

@@ -6,9 +6,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.os.Bundle;
 import android.view.View;
-import android.widget.CompoundButton;
 import android.widget.LinearLayout;
-import android.widget.Switch;
 import android.widget.TextView;
 
 import com.akscrobble.core.Strings;
@@ -22,9 +20,6 @@ public final class SettingsActivity extends Activity {
     private TextView notice;
     private Ui.Row authRow;
     private Ui.Row storageRow;
-    private Ui.Row remoteRow;
-    private Switch remoteToggle;
-    private boolean changingRemoteToggle;
     private String noticeText = "";
 
     @Override protected void onCreate(Bundle state) {
@@ -91,41 +86,10 @@ public final class SettingsActivity extends Activity {
     }
 
     private void addRemoteSection(LinearLayout body) {
-        body.addView(Ui.section(this, Ui.s(this, Strings.SET_SEC_REMOTE)));
+        body.addView(Ui.section(this, Ui.s(this, Strings.REMOTE_TITLE)));
         LinearLayout list = Ui.list(this);
-        remoteToggle = Ui.toggle(this, new Prefs(this).getBoolean(Prefs.REMOTE_ENABLED));
-        remoteRow = Ui.row(this, Ui.s(this, Strings.REMOTE_TITLE),
-                Ui.s(this, Strings.REMOTE_INFO_OFF), null, remoteToggle, null);
-        Ui.addRow(list, remoteRow.view);
-        remoteToggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override public void onCheckedChanged(CompoundButton button, boolean checked) {
-                if (changingRemoteToggle) return;
-                AppActions.setRemoteEnabled(SettingsActivity.this, checked);
-                updateRemoteRow();
-            }
-        });
+        addNavigationRow(list, Strings.REMOTE_SETTINGS, RemoteActivity.class);
         body.addView(list);
-        updateRemoteRow();
-    }
-
-    private void updateRemoteRow() {
-        if (remoteRow == null || remoteToggle == null) return;
-        Prefs prefs = new Prefs(this);
-        boolean enabled = prefs.getBoolean(Prefs.REMOTE_ENABLED);
-        if (remoteToggle.isChecked() != enabled) {
-            changingRemoteToggle = true;
-            remoteToggle.setChecked(enabled);
-            changingRemoteToggle = false;
-        }
-        remoteRow.subtitle.setVisibility(View.VISIBLE);
-        if (!enabled) {
-            remoteRow.subtitle.setText(Ui.s(this, Strings.REMOTE_INFO_OFF));
-        } else {
-            String address = "http://" + RemoteServer.localIpv4()
-                    + ":" + RemoteServer.configuredPort(this);
-            remoteRow.subtitle.setText(Ui.s(this, Strings.REMOTE_INFO_ON,
-                    address, RemoteServer.token(this)));
-        }
     }
 
     private void addDeviceSection(LinearLayout body) {
@@ -210,7 +174,6 @@ public final class SettingsActivity extends Activity {
         storageRow.subtitle.setVisibility(View.VISIBLE);
         storageRow.subtitle.setText(Ui.s(this, AppActions.hasStorage(this)
                 ? Strings.SET_GRANTED : Strings.SET_NOT_GRANTED));
-        updateRemoteRow();
     }
 
     private void showLanguageDialog(String[] keys) {

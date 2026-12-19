@@ -2,9 +2,7 @@ package com.akscrobble;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.content.res.ColorStateList;
 import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.util.Log;
@@ -45,6 +43,11 @@ public final class MainActivity extends Activity {
     private TextView nowTitle;
     private TextView nowDetail;
     private Switch serviceToggle;
+    private Switch remoteToggle;
+    private TextView remoteStatus;
+    private TextView remoteClients;
+    private boolean changingRemoteToggle;
+    private String lastRemoteStatus;
     private Ui.Row queueRow;
     private boolean refreshing;
     private boolean changingServiceToggle;
@@ -116,7 +119,7 @@ public final class MainActivity extends Activity {
                     @Override public void onCheckedChanged(android.widget.CompoundButton button,
                             boolean checked) {
                         if (changingServiceToggle) return;
-                        tintToggle(serviceToggle, checked);
+                        Ui.tintToggle(serviceToggle, checked);
                         showToast(AppActions.sendService(MainActivity.this,
                                 checked ? Const.ACTION_START : Const.ACTION_STOP));
                         updateStatus(StatusBus.snapshot());
@@ -138,6 +141,7 @@ public final class MainActivity extends Activity {
         nowDetail = Ui.text(this, "", 12, Ui.MUTED);
         hero.addView(nowDetail);
         screen.body.addView(hero);
+        addRemoteCard(screen.body);
 
         screen.body.addView(Ui.section(this, Ui.s(this, Strings.HOME_SEC_SOURCES)));
         LinearLayout sources = Ui.list(this);
@@ -175,6 +179,76 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void addRemoteCard(LinearLayout body) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14));
+        card.setBackground(Ui.pressable(this, Ui.SURFACE, Ui.SURFACE2, 12));
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View view) { open(RemoteActivity.class); }
+        });
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView title = Ui.text(this, Ui.s(this, Strings.REMOTE_TITLE), 16, Ui.FG);
+        title.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
+        texts.addView(title);
+        remoteStatus = Ui.text(this, "", 12, Ui.MUTED);
+        texts.addView(remoteStatus);
+        remoteClients = Ui.text(this, "", 12, Ui.MUTED);
+        texts.addView(remoteClients);
+        card.addView(texts, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        remoteToggle = Ui.toggle(this, false);
+        card.addView(remoteToggle);
+        remoteToggle.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(android.widget.CompoundButton button,
+                            boolean checked) {
+                        if (changingRemoteToggle) return;
+                        AppActions.setRemoteEnabled(MainActivity.this, checked);
+                        updateStatus(StatusBus.snapshot());
+                    }
+                });
+        body.addView(card);
+    }
+
+    private void updateRemoteCard(Prefs prefs) {
+        boolean enabled = prefs.getBoolean(Prefs.REMOTE_ENABLED);
+        changingRemoteToggle = true;
+        remoteToggle.setChecked(enabled);
+        Ui.tintToggle(remoteToggle, enabled);
+        changingRemoteToggle = false;
+
+        RemoteServer server = enabled ? RemoteServer.active() : null;
+        String text;
+        int color;
+        if (server != null) {
+            text = Ui.s(this, Strings.REMOTE_LISTENING,
+                    RemoteServer.localIpv4() + ":" + server.port());
+            color = Ui.OK;
+        } else if (enabled) {
+            text = Ui.s(this, Strings.REMOTE_NOT_LISTENING);
+            color = Ui.WARN;
+        } else {
+            text = Ui.s(this, Strings.REMOTE_OFF);
+            color = Ui.OFF;
+        }
+        String rendered = text + "|" + color;
+        if (!rendered.equals(lastRemoteStatus)) {
+            Ui.setStatus(remoteStatus, text, color);
+            lastRemoteStatus = rendered;
+        }
+        if (server == null) {
+            remoteClients.setVisibility(View.GONE);
+        } else {
+            int count = RemoteServer.connectedClients().size();
+            setTextIfChanged(remoteClients, Ui.s(this, count == 1
+                    ? Strings.REMOTE_CLIENT_ONE : Strings.REMOTE_CLIENT_MANY, count));
+            remoteClients.setVisibility(View.VISIBLE);
+        }
+    }
+
     private void addSourceRow(LinearLayout list, final int index) {
         final String pkg = sourcePackages[index];
         Switch toggle = Ui.toggle(this, new Prefs(this).getBoolean(Prefs.sourceEnabledKey(pkg)));
@@ -187,7 +261,7 @@ public final class MainActivity extends Activity {
                     @Override public void onCheckedChanged(android.widget.CompoundButton button,
                             boolean checked) {
                         if (changingSourceToggles) return;
-                        tintToggle(sourceToggles[index], checked);
+                        Ui.tintToggle(sourceToggles[index], checked);
                         AppActions.setSourceEnabled(MainActivity.this, pkg, checked);
                         updateStatus(StatusBus.snapshot());
                     }
@@ -207,7 +281,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < sourcePackages.length; i++) {
             boolean enabled = new Prefs(this).getBoolean(Prefs.sourceEnabledKey(sourcePackages[i]));
             sourceToggles[i].setChecked(enabled);
-            tintToggle(sourceToggles[i], enabled);
+            Ui.tintToggle(sourceToggles[i], enabled);
         }
         changingSourceToggles = false;
         refreshQueueCounts();
@@ -346,8 +420,9 @@ public final class MainActivity extends Activity {
         }
         changingServiceToggle = true;
         serviceToggle.setChecked(serviceEnabled);
-        tintToggle(serviceToggle, serviceEnabled);
+        Ui.tintToggle(serviceToggle, serviceEnabled);
         changingServiceToggle = false;
+        updateRemoteCard(prefs);
 
         String playing = serviceEnabled ? NowPlaying.pick(sourcePackages, snapshot) : null;
         if (playing == null) {
@@ -400,19 +475,13 @@ public final class MainActivity extends Activity {
         if (sourceToggles[index].isChecked() != sourceEnabled) {
             changingSourceToggles = true;
             sourceToggles[index].setChecked(sourceEnabled);
-            tintToggle(sourceToggles[index], sourceEnabled);
+            Ui.tintToggle(sourceToggles[index], sourceEnabled);
             changingSourceToggles = false;
         }
     }
 
     private void showToast(String message) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
-    }
-
-    private static void tintToggle(Switch toggle, boolean checked) {
-        if (Build.VERSION.SDK_INT >= 23) {
-            toggle.setTrackTintList(ColorStateList.valueOf(checked ? Ui.OK : Ui.OFF));
-        }
     }
 
     private static void setTextIfChanged(TextView view, String value) {

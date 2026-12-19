@@ -299,6 +299,13 @@ public final class Ui {
         return view;
     }
 
+    /** Track colour that follows the checked state. */
+    public static void tintToggle(Switch view, boolean checked) {
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            view.setTrackTintList(ColorStateList.valueOf(checked ? OK : OFF));
+        }
+    }
+
     public static Button button(Context c, String label, boolean primary,
             View.OnClickListener listener) {
         Button view = new Button(c);

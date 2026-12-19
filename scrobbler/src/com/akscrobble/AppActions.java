@@ -109,6 +109,25 @@ public final class AppActions {
         } catch (Throwable ignored) { return false; }
     }
 
+    public static boolean canWriteSettings(Context context) {
+        return Build.VERSION.SDK_INT < 23 || Settings.System.canWrite(context);
+    }
+
+    /** Opens this app's write-settings screen; returns a message on failure. */
+    public static String requestWriteSettings(Activity activity) {
+        try {
+            Intent request = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                    Uri.parse("package:" + activity.getPackageName()));
+            ResolveInfo target = activity.getPackageManager().resolveActivity(request, 0);
+            if (target == null || isUnsupportedStub(target))
+                return Ui.s(activity, Strings.REMOTE_WRITE_UNSUPPORTED, activity.getPackageName());
+            activity.startActivity(request);
+            return null;
+        } catch (Throwable error) {
+            return failure(activity, Strings.MAIN_OP_PERMISSION, error);
+        }
+    }
+
     public static String saveDiagnosticDump(Context context) {
         ScrobbleDb db = new ScrobbleDb(context);
         try {
@@ -127,7 +146,9 @@ public final class AppActions {
                         || Prefs.SESSION_API_KEY.equals(key)
                         || Prefs.LEGACY_API_KEY.equals(key)
                         || Prefs.LEGACY_API_SECRET.equals(key)
-                        || Prefs.REMOTE_TOKEN.equals(key) ? "***" : entry.getValue();
+                        || Prefs.REMOTE_CLIENTS.equals(key)
+                        // Leftover of the static-token builds.
+                        || "remote_token".equals(key) ? "***" : entry.getValue();
                 // sanitize_config は改行と区切り文字を含む。1 pref = 1 行を保って
                 // 診断ダンプを読める形に留める。
                 text.append(key).append('=').append(oneLine(value)).append('\n');
@@ -169,6 +190,8 @@ public final class AppActions {
     public static void setRemoteEnabled(Context context, boolean enabled) {
         Prefs prefs = new Prefs(context);
         prefs.putBoolean(Prefs.REMOTE_ENABLED, enabled);
+        if (enabled) RemotePairing.regenerate();
+        else RemotePairing.CODE.clear();
         if (enabled && !prefs.getBoolean(Prefs.SERVICE_ENABLED)) {
             sendService(context, Const.ACTION_START);
         }

@@ -157,10 +157,30 @@ public final class Strings {
     public static final String SET_CHECK_UPDATE = "settings.check_update";
     public static final String SET_UP_TO_DATE = "settings.up_to_date";
     public static final String SET_UPDATE_FAILED = "settings.update_failed";
-    public static final String SET_SEC_REMOTE = "settings.sec_remote";
     public static final String REMOTE_TITLE = "remote.title";
-    public static final String REMOTE_INFO_OFF = "remote.info_off";
-    public static final String REMOTE_INFO_ON = "remote.info_on";
+    public static final String REMOTE_SETTINGS = "remote.settings";
+    public static final String REMOTE_ENABLE = "remote.enable";
+    public static final String REMOTE_OFF = "remote.off";
+    public static final String REMOTE_LISTENING = "remote.listening";
+    public static final String REMOTE_NOT_LISTENING = "remote.not_listening";
+    public static final String REMOTE_CLIENT_ONE = "remote.client_one";
+    public static final String REMOTE_CLIENT_MANY = "remote.client_many";
+    public static final String REMOTE_SEC_PAIRING = "remote.sec_pairing";
+    public static final String REMOTE_EXPIRES = "remote.expires";
+    public static final String REMOTE_REGENERATE = "remote.regenerate";
+    public static final String REMOTE_SEC_CONNECTION = "remote.sec_connection";
+    public static final String REMOTE_ADDRESS = "remote.address";
+    public static final String REMOTE_DISCONNECT = "remote.disconnect";
+    public static final String REMOTE_SEC_PERMISSIONS = "remote.sec_permissions";
+    public static final String REMOTE_DAR_CONTROL = "remote.dar_control";
+    public static final String REMOTE_WRITE_GRANTED = "remote.write_granted";
+    public static final String REMOTE_WRITE_NOT_GRANTED = "remote.write_not_granted";
+    public static final String REMOTE_ALLOW = "remote.allow";
+    public static final String REMOTE_WRITE_UNSUPPORTED = "remote.write_unsupported";
+    public static final String REMOTE_BATTERY = "remote.battery";
+    public static final String REMOTE_EXCLUDED = "remote.excluded";
+    public static final String REMOTE_NOT_EXCLUDED = "remote.not_excluded";
+    public static final String REMOTE_EXCLUDE = "remote.exclude";
 
     private static final String[][] TABLE = {
         {NOTIF_TITLE, "AKScrobble", "AKScrobble", "AKScrobble"},
@@ -314,10 +334,30 @@ public final class Strings {
         {SET_CHECK_UPDATE, "アップデートを確認", "Check for updates", "업데이트 확인"},
         {SET_UP_TO_DATE, "最新版です。", "You have the latest version.", "최신 버전입니다."},
         {SET_UPDATE_FAILED, "更新を確認できませんでした。", "Could not check for updates.", "업데이트를 확인할 수 없습니다."},
-        {SET_SEC_REMOTE, "リモート", "Remote", "원격"},
-        {REMOTE_TITLE, "AKRemote サーバー", "AKRemote server", "AKRemote 서버"},
-        {REMOTE_INFO_OFF, "無効", "Disabled", "비활성화됨"},
-        {REMOTE_INFO_ON, "{0}\nトークン: {1}", "{0}\nToken: {1}", "{0}\n토큰: {1}"},
+        {REMOTE_TITLE, "リモート", "Remote", "원격"},
+        {REMOTE_SETTINGS, "リモート設定", "Remote settings", "원격 설정"},
+        {REMOTE_ENABLE, "リモートを有効化", "Enable remote", "원격 사용"},
+        {REMOTE_OFF, "オフ", "Off", "꺼짐"},
+        {REMOTE_LISTENING, "待受中 · {0}", "Listening · {0}", "대기 중 · {0}"},
+        {REMOTE_NOT_LISTENING, "待受していません", "Not listening", "대기 중이 아님"},
+        {REMOTE_CLIENT_ONE, "{0} 台接続中", "{0} client connected", "{0}대 연결됨"},
+        {REMOTE_CLIENT_MANY, "{0} 台接続中", "{0} clients connected", "{0}대 연결됨"},
+        {REMOTE_SEC_PAIRING, "ペアリング", "Pairing", "페어링"},
+        {REMOTE_EXPIRES, "有効期限 {0}", "Expires in {0}", "{0} 후 만료"},
+        {REMOTE_REGENERATE, "再生成", "Regenerate", "재생성"},
+        {REMOTE_SEC_CONNECTION, "接続", "Connection", "연결"},
+        {REMOTE_ADDRESS, "アドレス", "Address", "주소"},
+        {REMOTE_DISCONNECT, "切断", "Disconnect", "연결 해제"},
+        {REMOTE_SEC_PERMISSIONS, "権限", "Permissions", "권한"},
+        {REMOTE_DAR_CONTROL, "DAR 制御", "DAR control", "DAR 제어"},
+        {REMOTE_WRITE_GRANTED, "書き込み許可済み", "Write access granted", "쓰기 권한 허용됨"},
+        {REMOTE_WRITE_NOT_GRANTED, "書き込み未許可", "Write access not granted", "쓰기 권한 없음"},
+        {REMOTE_ALLOW, "許可", "Allow", "허용"},
+        {REMOTE_WRITE_UNSUPPORTED, "この端末は設定画面を開けません。\nPC から次を実行してください:\nadb shell appops set {0} WRITE_SETTINGS allow", "This device cannot open the permission screen.\nRun this command from a PC:\nadb shell appops set {0} WRITE_SETTINGS allow", "이 기기에서는 권한 화면을 열 수 없습니다.\nPC에서 다음 명령을 실행하세요:\nadb shell appops set {0} WRITE_SETTINGS allow"},
+        {REMOTE_BATTERY, "電池最適化", "Battery optimization", "배터리 최적화"},
+        {REMOTE_EXCLUDED, "除外済み", "Excluded", "제외됨"},
+        {REMOTE_NOT_EXCLUDED, "未除外", "Not excluded", "제외 안 됨"},
+        {REMOTE_EXCLUDE, "除外", "Exclude", "제외"},
     };
 
     public static String get(Lang lang, String key, Object... args) {

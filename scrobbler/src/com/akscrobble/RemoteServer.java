@@ -25,6 +25,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
 
+import com.akscrobble.core.ClientTokens;
 import com.akscrobble.core.Const;
 import com.akscrobble.core.RemoteRules;
 import com.akscrobble.core.TrackInfo;
@@ -42,16 +43,16 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
@@ -66,7 +67,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Minimal LAN HTTP server that lets AKRemote clients see and control the
  * player AKScrobble is currently linked to. Plain ServerSocket based, no
  * external dependencies. Only private-network peers are accepted and every
- * request requires the pairing token in the X-AKRemote-Token header. Started and stopped by ScrobbleService;
+ * request
+ * except POST /api/pair requires a paired client's token in the X-AKRemote-Token
+ * header. Started and stopped by ScrobbleService;
  * fully off unless Prefs.REMOTE_ENABLED is set.
  */
 public final class RemoteServer {
@@ -88,16 +91,19 @@ public final class RemoteServer {
     private static final int SOCKET_TIMEOUT_MS = 10000;
     private static final long REQUEST_DEADLINE_MS = 20000L;
     private static final long SSE_WRITE_DEADLINE_MS = 10000L;
+    private static final int MAX_PAIR_BODY_BYTES = 4096;
     private static final int MAX_CONNECTIONS = 24;
     private static final int MAX_SSE_CLIENTS = 6;
     private static final long SSE_HEARTBEAT_MS = 15000L;
 
+    private static volatile RemoteServer active;
+
     private final Context context;
     private final Host host;
     private final int port;
-    private final String token;
     private final List<SseClient> sseClients = new ArrayList<SseClient>();
-    private final Set<Socket> openSockets = new HashSet<Socket>();
+    /** Accepted sockets; the value is the authenticated client name, if any. */
+    private final Map<Socket, String> openSockets = new HashMap<Socket, String>();
     private final Object sseLock = new Object();
     private final Object formatLock = new Object();
     private final AtomicBoolean pushPending = new AtomicBoolean();
@@ -122,7 +128,6 @@ public final class RemoteServer {
         this.context = context.getApplicationContext();
         this.host = host;
         this.port = configuredPort(context);
-        this.token = token(context);
     }
 
     public int port() {
@@ -134,22 +139,43 @@ public final class RemoteServer {
         return value > 0 && value < 65536 ? value : DEFAULT_PORT;
     }
 
-    /** Returns the pairing token, generating and persisting one on first use. */
-    public static synchronized String token(Context context) {
-        Prefs prefs = new Prefs(context);
-        String value = prefs.getString(Prefs.REMOTE_TOKEN);
-        if (value == null || value.length() < 16) {
-            byte[] raw = new byte[18];
-            new SecureRandom().nextBytes(raw);
-            StringBuilder hex = new StringBuilder(raw.length * 2);
-            for (byte b : raw) {
-                hex.append(Character.forDigit((b >> 4) & 0xF, 16));
-                hex.append(Character.forDigit(b & 0xF, 16));
+    /** The listening server, or null. */
+    static RemoteServer active() {
+        return active;
+    }
+
+    /** Names of the paired clients that hold a live event stream. */
+    static Set<String> connectedClients() {
+        Set<String> names = new TreeSet<String>();
+        RemoteServer server = active;
+        if (server == null) return names;
+        synchronized (server.sseLock) {
+            for (SseClient client : server.sseClients) {
+                if (!client.closed) names.add(client.name);
             }
-            value = hex.toString();
-            prefs.putString(Prefs.REMOTE_TOKEN, value);
         }
-        return value;
+        return names;
+    }
+
+    /** Revokes the client's token, then drops its live connections. */
+    static void revokeClient(Context context, String name) {
+        RemotePairing.revoke(context, name);
+        RemoteServer server = active;
+        if (server != null) server.drop(name);
+    }
+
+    private void drop(String name) {
+        synchronized (sseLock) {
+            for (int i = sseClients.size() - 1; i >= 0; i--) {
+                if (name.equals(sseClients.get(i).name)) sseClients.remove(i).close();
+            }
+            sseLock.notifyAll();
+        }
+        synchronized (openSockets) {
+            for (Map.Entry<Socket, String> entry : openSockets.entrySet()) {
+                if (name.equals(entry.getValue())) closeQuietly(entry.getKey());
+            }
+        }
     }
 
     /** Best-effort LAN IPv4 address of this device, for display and pairing. */
@@ -216,6 +242,7 @@ public final class RemoteServer {
         context.getContentResolver().registerContentObserver(
                 Settings.System.CONTENT_URI, true, settingsObserver);
         registerNsd();
+        active = this;
         StatusBus.put("remote", "on");
         StatusBus.put("remote_addr", "http://" + localIpv4() + ":" + port);
         Log.i(Const.TAG, "RemoteServer listening on port " + port);
@@ -225,6 +252,7 @@ public final class RemoteServer {
     public synchronized void stop() {
         if (!running) return;
         running = false;
+        if (active == this) active = null;
         unregisterNsd();
         context.getContentResolver().unregisterContentObserver(settingsObserver);
         try { serverSocket.close(); } catch (IOException ignored) { }
@@ -234,7 +262,7 @@ public final class RemoteServer {
             sseLock.notifyAll();
         }
         synchronized (openSockets) {
-            for (Socket socket : openSockets) closeQuietly(socket);
+            for (Socket socket : openSockets.keySet()) closeQuietly(socket);
             openSockets.clear();
         }
         pool.shutdownNow();
@@ -281,7 +309,7 @@ public final class RemoteServer {
                 continue;
             }
             synchronized (openSockets) {
-                openSockets.add(client);
+                openSockets.put(client, null);
             }
             try {
                 pool.execute(new Runnable() {
@@ -343,9 +371,19 @@ public final class RemoteServer {
                 path = target.substring(0, q);
                 query = target.substring(q + 1);
             }
-            if (!tokenMatches(headers.get(TOKEN_HEADER))) {
+            // The bootstrap route: the pairing code is its only credential.
+            if ("POST".equals(method) && "/api/pair".equals(path)) {
+                handlePair(in, out, headers);
+                return;
+            }
+            String token = headers.get(TOKEN_HEADER);
+            String clientName = RemotePairing.clientFor(context, token);
+            if (clientName == null) {
                 sendJson(out, 401, errorJson("unauthorized"));
                 return;
+            }
+            synchronized (openSockets) {
+                openSockets.put(client, clientName);
             }
             if ("GET".equals(method) && "/api/status".equals(path)) {
                 sendJson(out, 200, buildStatusJson());
@@ -355,7 +393,7 @@ public final class RemoteServer {
                 else sendBytes(out, 200, "image/jpeg", art);
             } else if ("GET".equals(method) && "/api/events".equals(path)) {
                 timeout.cancel(false);
-                serveEvents(client, out);
+                serveEvents(client, out, token);
             } else if ("POST".equals(method) && "/api/control".equals(path)) {
                 handleControl(in, out, headers);
             } else if ("GET".equals(method) && "/api/library/playlists".equals(path)) {
@@ -381,8 +419,45 @@ public final class RemoteServer {
         }
     }
 
+    private void handlePair(InputStream in, OutputStream out,
+            Map<String, String> headers) throws IOException {
+        Map<String, Object> request = readJsonObject(in, out, headers, MAX_PAIR_BODY_BYTES);
+        if (request == null) return;
+        String name = ClientTokens.cleanName(request.get("clientName"));
+        if (name == null) {
+            sendJson(out, 400, errorJson("invalid_client_name"));
+            return;
+        }
+        Object code = request.get("code");
+        String token = code instanceof String
+                ? RemotePairing.pair(context, (String) code, name) : null;
+        if (token == null) {
+            sendJson(out, 403, errorJson("invalid_code"));
+            return;
+        }
+        // Re-pairing replaced this name's token; end sessions using the old one.
+        drop(name);
+        StringBuilder json = new StringBuilder("{");
+        stringField(json, "token", token);
+        sendJson(out, 200, json.append('}').toString());
+    }
+
     private void handleControl(InputStream in, OutputStream out,
             Map<String, String> headers) throws IOException {
+        Map<String, Object> request = readJsonObject(in, out, headers, MAX_BODY_BYTES);
+        if (request == null) return;
+        try {
+            doControl(RemoteRules.parse(request));
+        } catch (HttpError error) {
+            sendJson(out, error.code, errorJson(error.error));
+            return;
+        }
+        sendJson(out, 200, "{\"ok\":true}");
+    }
+
+    /** Returns null after answering with an error. */
+    private Map<String, Object> readJsonObject(InputStream in, OutputStream out,
+            Map<String, String> headers, int limit) throws IOException {
         int length = 0;
         String lengthHeader = headers.get("content-length");
         if (lengthHeader != null) {
@@ -391,11 +466,11 @@ public final class RemoteServer {
         }
         if (length < 0) {
             sendJson(out, 400, errorJson("bad_request"));
-            return;
+            return null;
         }
-        if (length > MAX_BODY_BYTES) {
+        if (length > limit) {
             sendJson(out, 413, errorJson("body_too_large"));
-            return;
+            return null;
         }
         byte[] body = new byte[length];
         int read = 0;
@@ -406,28 +481,22 @@ public final class RemoteServer {
         }
         if (read < length) {
             sendJson(out, 400, errorJson("bad_request"));
-            return;
+            return null;
         }
         Object parsed;
         try {
             parsed = MiniJson.parse(new String(body, 0, read, "UTF-8"));
         } catch (Throwable error) {
             sendJson(out, 400, errorJson("invalid_json"));
-            return;
+            return null;
         }
         if (!(parsed instanceof Map)) {
             sendJson(out, 400, errorJson("invalid_json"));
-            return;
+            return null;
         }
         @SuppressWarnings("unchecked")
-        Map<String, Object> request = (Map<String, Object>) parsed;
-        try {
-            doControl(RemoteRules.parse(request));
-        } catch (HttpError error) {
-            sendJson(out, error.code, errorJson(error.error));
-            return;
-        }
-        sendJson(out, 200, "{\"ok\":true}");
+        Map<String, Object> result = (Map<String, Object>) parsed;
+        return result;
     }
 
     private void doControl(RemoteRules.Command command) throws HttpError {
@@ -525,11 +594,16 @@ public final class RemoteServer {
 
     // ------------------------------------------------------------------ SSE
 
-    private void serveEvents(Socket client, OutputStream out) throws IOException {
-        SseClient sse = new SseClient(client);
+    private void serveEvents(Socket client, OutputStream out, String token)
+            throws IOException {
+        SseClient sse;
         long seen;
         synchronized (sseLock) {
             if (!running) return;
+            // Checked under sseLock so that a concurrent revoke cannot be missed.
+            String name = RemotePairing.clientFor(context, token);
+            if (name == null) return;
+            sse = new SseClient(client, name);
             // Evict the oldest so that reconnects reclaim half-open sessions.
             while (sseClients.size() >= MAX_SSE_CLIENTS) sseClients.remove(0).close();
             sseClients.add(sse);
@@ -595,10 +669,12 @@ public final class RemoteServer {
 
     private static final class SseClient {
         private final Socket socket;
+        final String name;
         volatile boolean closed;
 
-        SseClient(Socket socket) {
+        SseClient(Socket socket, String name) {
             this.socket = socket;
+            this.name = name;
         }
 
         void close() {
@@ -1103,13 +1179,6 @@ public final class RemoteServer {
     }
 
     // -------------------------------------------------------------- HTTP core
-
-    private boolean tokenMatches(String provided) {
-        if (provided == null) return false;
-        byte[] expected = token.getBytes();
-        byte[] actual = provided.trim().getBytes();
-        return MessageDigest.isEqual(expected, actual);
-    }
 
     private static String readLine(InputStream in, int limit) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
