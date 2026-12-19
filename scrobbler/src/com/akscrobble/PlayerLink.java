@@ -7,6 +7,7 @@ import android.media.MediaMetadata;
 import android.media.browse.MediaBrowser;
 import android.media.session.MediaController;
 import android.media.session.PlaybackState;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -39,7 +40,7 @@ public final class PlayerLink {
     private long connectStartedElapsed;
     private long nextAttemptAtElapsed;
     private MediaBrowser browser;
-    private MediaController controller;
+    private volatile MediaController controller;
 
     private final MediaController.Callback controllerCallback =
             new MediaController.Callback() {
@@ -100,6 +101,84 @@ public final class PlayerLink {
 
     public String state() {
         return state;
+    }
+
+    // ---- Remote control surface (used by RemoteServer) ----
+    // The controller is created on the main thread but TransportControls
+    // calls are Binder IPC and safe to issue from the server threads.
+
+    public boolean isConnected() {
+        return controller != null && "connected".equals(state);
+    }
+
+    public MediaMetadata currentMetadata() {
+        MediaController current = controller;
+        if (current == null) return null;
+        try { return current.getMetadata(); }
+        catch (Throwable ignored) { return null; }
+    }
+
+    public PlaybackState currentPlaybackState() {
+        MediaController current = controller;
+        if (current == null) return null;
+        try { return current.getPlaybackState(); }
+        catch (Throwable ignored) { return null; }
+    }
+
+    public boolean play() {
+        MediaController.TransportControls controls = controls();
+        if (controls == null) return false;
+        controls.play();
+        return true;
+    }
+
+    public boolean pause() {
+        MediaController.TransportControls controls = controls();
+        if (controls == null) return false;
+        controls.pause();
+        return true;
+    }
+
+    public boolean skipToNext() {
+        MediaController.TransportControls controls = controls();
+        if (controls == null) return false;
+        controls.skipToNext();
+        return true;
+    }
+
+    public boolean skipToPrevious() {
+        MediaController.TransportControls controls = controls();
+        if (controls == null) return false;
+        controls.skipToPrevious();
+        return true;
+    }
+
+    public boolean seekTo(long positionMs) {
+        MediaController.TransportControls controls = controls();
+        if (controls == null) return false;
+        controls.seekTo(positionMs);
+        return true;
+    }
+
+    public boolean playFromMediaId(String mediaId, Bundle extras) {
+        MediaController.TransportControls controls = controls();
+        if (controls == null) return false;
+        controls.playFromMediaId(mediaId, extras);
+        return true;
+    }
+
+    public boolean sendCustomAction(String action, Bundle extras) {
+        MediaController.TransportControls controls = controls();
+        if (controls == null) return false;
+        controls.sendCustomAction(action, extras);
+        return true;
+    }
+
+    private MediaController.TransportControls controls() {
+        MediaController current = controller;
+        if (current == null) return null;
+        try { return current.getTransportControls(); }
+        catch (Throwable ignored) { return null; }
     }
 
     private void runOnMain(Runnable action) {

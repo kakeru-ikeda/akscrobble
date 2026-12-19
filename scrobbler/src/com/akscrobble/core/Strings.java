@@ -157,6 +157,10 @@ public final class Strings {
     public static final String SET_CHECK_UPDATE = "settings.check_update";
     public static final String SET_UP_TO_DATE = "settings.up_to_date";
     public static final String SET_UPDATE_FAILED = "settings.update_failed";
+    public static final String SET_SEC_REMOTE = "settings.sec_remote";
+    public static final String REMOTE_TITLE = "remote.title";
+    public static final String REMOTE_INFO_OFF = "remote.info_off";
+    public static final String REMOTE_INFO_ON = "remote.info_on";
 
     private static final String[][] TABLE = {
         {NOTIF_TITLE, "AKScrobble", "AKScrobble", "AKScrobble"},
@@ -310,6 +314,10 @@ public final class Strings {
         {SET_CHECK_UPDATE, "アップデートを確認", "Check for updates", "업데이트 확인"},
         {SET_UP_TO_DATE, "最新版です。", "You have the latest version.", "최신 버전입니다."},
         {SET_UPDATE_FAILED, "更新を確認できませんでした。", "Could not check for updates.", "업데이트를 확인할 수 없습니다."},
+        {SET_SEC_REMOTE, "リモート", "Remote", "원격"},
+        {REMOTE_TITLE, "AKRemote サーバー", "AKRemote server", "AKRemote 서버"},
+        {REMOTE_INFO_OFF, "無効", "Disabled", "비활성화됨"},
+        {REMOTE_INFO_ON, "{0}\nトークン: {1}", "{0}\nToken: {1}", "{0}\n토큰: {1}"},
     };
 
     public static String get(Lang lang, String key, Object... args) {
