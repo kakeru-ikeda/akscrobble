@@ -42,6 +42,7 @@ public final class ScrobblerTests {
         ScrobsignTests.run();
         LastfmCallTests.run();
         RemoteRulesTests.run();
+        FormatRulesTests.run();
         PairingTests.run();
         System.exit(TestKit.finish());
     }
