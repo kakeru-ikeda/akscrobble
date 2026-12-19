@@ -27,6 +27,7 @@ import android.util.Log;
 
 import com.akscrobble.core.ClientTokens;
 import com.akscrobble.core.Const;
+import com.akscrobble.core.FormatRules;
 import com.akscrobble.core.RemoteRules;
 import com.akscrobble.core.TrackInfo;
 import com.akscrobble.core.update.MiniJson;
@@ -775,6 +776,10 @@ public final class RemoteServer {
         String format = Const.PKG_AKMUSIC.equals(pkg) ? buildFormatJson(mediaId) : null;
         json.append(format == null ? "null" : format);
         json.append(',');
+        stringField(json, "deviceModel", Build.MODEL);
+        json.append(',');
+        stringField(json, "deviceName", FormatRules.deviceName(deviceNameSetting(), Build.MODEL));
+        json.append(',');
         numberField(json, "serverTimeMs", System.currentTimeMillis());
         json.append('}');
         return json.toString();
@@ -837,6 +842,14 @@ public final class RemoteServer {
         return -1L;
     }
 
+    private String deviceNameSetting() {
+        try {
+            return Settings.Global.getString(context.getContentResolver(), "device_name");
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
     // ---------------------------------------------------------------- format
 
     private String buildFormatJson(long mediaId) {
@@ -845,7 +858,9 @@ public final class RemoteServer {
             if (mediaId == formatMediaId) return formatJson;
         }
         String result = null;
-        String path = queryMediaPath(mediaId);
+        String[] info = queryMediaInfo(mediaId);
+        String path = info == null ? null : info[0];
+        String storeMime = info == null ? null : info[1];
         if (path != null) {
             MediaExtractor extractor = new MediaExtractor();
             try {
@@ -856,11 +871,13 @@ public final class RemoteServer {
                     if (mime == null || !mime.startsWith("audio/")) continue;
                     int sampleRate = format.containsKey(MediaFormat.KEY_SAMPLE_RATE)
                             ? format.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 0;
+                    byte[] head = readAudioHead(path);
+                    String codec = FormatRules.codec(head, storeMime, mime);
                     Integer bitDepth = null;
-                    if ("audio/flac".equals(mime)) {
-                        int[] flac = readFlacStreamInfo(path);
+                    if ("FLAC".equals(codec)) {
+                        int[] flac = FormatRules.parseFlacStreamInfo(head);
                         if (flac != null) {
-                            if (sampleRate <= 0) sampleRate = flac[0];
+                            if (flac[0] > 0) sampleRate = flac[0];
                             bitDepth = Integer.valueOf(flac[1]);
                         }
                     }
@@ -869,7 +886,7 @@ public final class RemoteServer {
                     json.append(",\"bitDepth\":");
                     json.append(bitDepth == null ? "null" : bitDepth.toString());
                     json.append(",\"codec\":");
-                    appendJsonString(json, codecName(mime));
+                    appendJsonString(json, codec);
                     json.append('}');
                     result = json.toString();
                     break;
@@ -890,16 +907,16 @@ public final class RemoteServer {
         return result;
     }
 
-    private String queryMediaPath(long mediaId) {
+    private String[] queryMediaInfo(long mediaId) {
         Cursor cursor = null;
         try {
             cursor = context.getContentResolver().query(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    new String[] {MediaStore.Audio.Media.DATA},
+                    new String[] {MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.MIME_TYPE},
                     MediaStore.Audio.Media._ID + "=?",
                     new String[] {Long.toString(mediaId)}, null);
             if (cursor == null || !cursor.moveToFirst()) return null;
-            return cursor.getString(0);
+            return new String[] {cursor.getString(0), cursor.getString(1)};
         } catch (Throwable error) {
             return null;
         } finally {
@@ -907,25 +924,57 @@ public final class RemoteServer {
         }
     }
 
-    /** Reads sample rate and bits per sample from a FLAC STREAMINFO block. */
-    private static int[] readFlacStreamInfo(String path) {
+    /** Reads up to 64 bytes starting at {@link FormatRules#audioOffset(byte[])}. */
+    private static byte[] readAudioHead(String path) {
+        if (path == null) return null;
         InputStream in = null;
         try {
             in = new FileInputStream(path);
-            byte[] head = new byte[42];
-            int read = 0;
-            while (read < head.length) {
-                int n = in.read(head, read, head.length - read);
+            byte[] buf = new byte[64];
+            int headRead = 0;
+            while (headRead < 10) {
+                int n = in.read(buf, headRead, 10 - headRead);
+                if (n < 0) break;
+                headRead += n;
+            }
+            if (headRead < 10) {
+                byte[] out = new byte[headRead];
+                System.arraycopy(buf, 0, out, 0, headRead);
+                return out;
+            }
+            byte[] first10 = new byte[10];
+            System.arraycopy(buf, 0, first10, 0, 10);
+            int offset = FormatRules.audioOffset(first10);
+            if (offset == 0) {
+                int total = headRead;
+                while (total < buf.length) {
+                    int n = in.read(buf, total, buf.length - total);
+                    if (n < 0) break;
+                    total += n;
+                }
+                if (total == buf.length) return buf;
+                byte[] out = new byte[total];
+                System.arraycopy(buf, 0, out, 0, total);
+                return out;
+            }
+            int remaining = offset - 10;
+            byte[] scratch = new byte[4096];
+            while (remaining > 0) {
+                int toRead = Math.min(remaining, scratch.length);
+                int n = in.read(scratch, 0, toRead);
                 if (n < 0) return null;
-                read += n;
+                remaining -= n;
             }
-            if (head[0] != 'f' || head[1] != 'L' || head[2] != 'a' || head[3] != 'C') {
-                return null;
+            int freshRead = 0;
+            while (freshRead < buf.length) {
+                int n = in.read(buf, freshRead, buf.length - freshRead);
+                if (n < 0) break;
+                freshRead += n;
             }
-            int sampleRate = ((head[18] & 0xFF) << 12) | ((head[19] & 0xFF) << 4)
-                    | ((head[20] & 0xFF) >> 4);
-            int bitDepth = (((head[20] & 0x01) << 4) | ((head[21] >> 4) & 0x0F)) + 1;
-            return new int[] {sampleRate, bitDepth};
+            if (freshRead == buf.length) return buf;
+            byte[] out = new byte[freshRead];
+            System.arraycopy(buf, 0, out, 0, freshRead);
+            return out;
         } catch (Throwable error) {
             return null;
         } finally {
@@ -933,17 +982,6 @@ public final class RemoteServer {
                 try { in.close(); } catch (IOException ignored) { }
             }
         }
-    }
-
-    private static String codecName(String mime) {
-        if ("audio/flac".equals(mime)) return "FLAC";
-        if ("audio/mpeg".equals(mime)) return "MP3";
-        if ("audio/mp4a-latm".equals(mime) || "audio/aac".equals(mime)) return "AAC";
-        if ("audio/x-ms-wma".equals(mime)) return "WMA";
-        if ("audio/vorbis".equals(mime) || "audio/ogg".equals(mime)) return "OGG";
-        if ("audio/opus".equals(mime)) return "OPUS";
-        if ("audio/raw".equals(mime) || "audio/x-wav".equals(mime)) return "WAV";
-        return mime;
     }
 
     // --------------------------------------------------------------- library
@@ -1143,6 +1181,8 @@ public final class RemoteServer {
             info.setServiceName(NSD_SERVICE_NAME);
             info.setServiceType(NSD_SERVICE_TYPE);
             info.setPort(port);
+            setTxt(info, "model", Build.MODEL);
+            setTxt(info, "name", FormatRules.deviceName(deviceNameSetting(), Build.MODEL));
             nsdListener = new NsdManager.RegistrationListener() {
                 @Override public void onServiceRegistered(NsdServiceInfo serviceInfo) {
                     Log.i(Const.TAG, "RemoteServer NSD registered: "
@@ -1166,6 +1206,15 @@ public final class RemoteServer {
             Log.w(Const.TAG, "RemoteServer NSD unavailable", error);
             nsdManager = null;
             nsdListener = null;
+        }
+    }
+
+    private static void setTxt(NsdServiceInfo info, String key, String value) {
+        if (value == null) return;
+        try {
+            info.setAttribute(key, value);
+        } catch (IllegalArgumentException tooLong) {
+            Log.w(Const.TAG, "RemoteServer NSD TXT skipped: " + key);
         }
     }
 
