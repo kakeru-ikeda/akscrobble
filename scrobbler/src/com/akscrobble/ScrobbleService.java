@@ -23,10 +23,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Source toggles write Prefs.sourceEnabledKey before sending ACTION_SOURCES.
  * The service applies the changed source without restarting. */
-public final class ScrobbleService extends Service implements PlayerLink.Listener {
+public final class ScrobbleService extends Service
+        implements PlayerLink.Listener, RemoteServer.Host {
     private static final long NOTIFICATION_INTERVAL_MS = 5000L;
 
     private final Handler handler = new Handler();
@@ -34,6 +36,13 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
             new LinkedHashMap<String, PlayerLink>();
     private final Map<String, PlayTracker> trackers =
             new LinkedHashMap<String, PlayTracker>();
+    private final Map<String, TrackInfo> latestTracks =
+            new ConcurrentHashMap<String, TrackInfo>();
+    /** Immutable copy of playerLinks for RemoteServer threads. */
+    private volatile Map<String, PlayerLink> remoteLinks =
+            new LinkedHashMap<String, PlayerLink>();
+    private volatile String activePkg;
+    private RemoteServer remoteServer;
     private volatile Sanitizer sanitizer;
     private AlbumResolver albumResolver;
     private ScrobbleDb database;
@@ -99,6 +108,7 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
         sender = new Sender(this, database, handler);
         lastPeriodicDrainElapsed = StatusBus.serviceStartedElapsed;
         applySources();
+        syncRemoteServer();
         handler.post(supervisor);
     }
 
@@ -111,16 +121,23 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
             sender.requestDrain("manual");
         } else if (intent != null && Const.ACTION_SOURCES.equals(intent.getAction())) {
             applySources();
+        } else if (intent != null && Const.ACTION_REMOTE.equals(intent.getAction())) {
+            syncRemoteServer();
         }
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        if (remoteServer != null) {
+            remoteServer.stop();
+            remoteServer = null;
+        }
         for (PlayerLink link : playerLinks.values()) {
             link.stop();
         }
         playerLinks.clear();
+        remoteLinks = new LinkedHashMap<String, PlayerLink>();
         trackers.clear();
         if (sender != null) sender.close();
         if (database != null) database.close();
@@ -145,7 +162,11 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
             // 直前に tracker.onMetadata -> onNowPlaying が発行した解決済み status を
             // 未解決の値で上書きしてしまい、AK Music の album が UI 上ずっと null に見える
             // （送信時は別途 enrichAkAlbum を通るので送信データ自体は正しかった）。
-            publishTrackStatus(pkg, enrichAkAlbum(track));
+            TrackInfo enriched = enrichAkAlbum(track);
+            latestTracks.put(pkg, enriched);
+            if (activePkg == null) activePkg = pkg;
+            notifyRemoteChanged();
+            publishTrackStatus(pkg, enriched);
             publishTrackerStatus(pkg, tracker, elapsed);
         }
     }
@@ -154,6 +175,8 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
     public void onState(String pkg, int state, long positionMs, float speed) {
         Log.i(Const.TAG, pkg + " playback state=" + state + " position=" + positionMs
                 + " speed=" + speed);
+        if (state == Const.STATE_PLAYING || activePkg == null) activePkg = pkg;
+        notifyRemoteChanged();
         StatusBus.put("playback_" + Sources.statusKey(pkg), Integer.toString(state));
         PlayTracker tracker = trackers.get(pkg);
         if (tracker != null) {
@@ -167,6 +190,7 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
     @Override
     public void onLinkState(String pkg, String state) {
         Log.i(Const.TAG, pkg + " link=" + state);
+        notifyRemoteChanged();
         StatusBus.put("link_" + Sources.statusKey(pkg), state);
         if ("suspended".equals(state) || "failed".equals(state)) {
             PlayTracker tracker = trackers.get(pkg);
@@ -254,6 +278,8 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
         for (String pkg : plan.stop) {
             PlayerLink link = playerLinks.remove(pkg);
             if (link != null) link.stop();
+            latestTracks.remove(pkg);
+            if (pkg.equals(activePkg)) activePkg = null;
             PlayTracker tracker = trackers.remove(pkg);
             if (tracker != null) {
                 tracker.onDisconnected(System.currentTimeMillis(),
@@ -276,5 +302,50 @@ public final class ScrobbleService extends Service implements PlayerLink.Listene
             playerLinks.put(pkg, link);
             link.start();
         }
+        remoteLinks = new LinkedHashMap<String, PlayerLink>(playerLinks);
+        notifyRemoteChanged();
+    }
+
+    // ---- RemoteServer lifecycle and Host ----
+
+    private void syncRemoteServer() {
+        boolean enabled = new Prefs(this).getBoolean(Prefs.REMOTE_ENABLED);
+        if (remoteServer != null
+                && (!enabled || remoteServer.port() != RemoteServer.configuredPort(this))) {
+            remoteServer.stop();
+            remoteServer = null;
+        }
+        if (enabled && remoteServer == null) {
+            RemoteServer server = new RemoteServer(this, this);
+            // Keep nothing on a bind failure so that the next sync retries.
+            if (server.start()) remoteServer = server;
+        }
+    }
+
+    private void notifyRemoteChanged() {
+        RemoteServer server = remoteServer;
+        if (server != null) server.notifyChanged();
+    }
+
+    @Override
+    public String activePackage() {
+        Map<String, PlayerLink> links = remoteLinks;
+        String preferred = activePkg;
+        PlayerLink link = preferred == null ? null : links.get(preferred);
+        if (link != null && link.isConnected()) return preferred;
+        for (Map.Entry<String, PlayerLink> entry : links.entrySet()) {
+            if (entry.getValue().isConnected()) return entry.getKey();
+        }
+        return link == null ? null : preferred;
+    }
+
+    @Override
+    public PlayerLink link(String pkg) {
+        return remoteLinks.get(pkg);
+    }
+
+    @Override
+    public TrackInfo track(String pkg) {
+        return latestTracks.get(pkg);
     }
 }

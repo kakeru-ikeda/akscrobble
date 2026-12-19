@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
     <application
         android:allowBackup="false"
@@ -34,6 +35,10 @@
             android:name="com.akscrobble.SettingsActivity"
             android:exported="false"
             android:label="Settings" />
+        <activity
+            android:name="com.akscrobble.RemoteActivity"
+            android:exported="false"
+            android:label="Remote" />
         <activity
             android:name="com.akscrobble.AuthActivity"
             android:exported="false"

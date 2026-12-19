@@ -126,7 +126,10 @@ public final class AppActions {
                 Object value = Prefs.SESSION_KEY.equals(key)
                         || Prefs.SESSION_API_KEY.equals(key)
                         || Prefs.LEGACY_API_KEY.equals(key)
-                        || Prefs.LEGACY_API_SECRET.equals(key) ? "***" : entry.getValue();
+                        || Prefs.LEGACY_API_SECRET.equals(key)
+                        || Prefs.REMOTE_CLIENTS.equals(key)
+                        // Leftover of the static-token builds.
+                        || "remote_token".equals(key) ? "***" : entry.getValue();
                 // sanitize_config は改行と区切り文字を含む。1 pref = 1 行を保って
                 // 診断ダンプを読める形に留める。
                 text.append(key).append('=').append(oneLine(value)).append('\n');
@@ -159,6 +162,27 @@ public final class AppActions {
             return Ui.s(context, Strings.MAIN_REQUEST_SENT, action);
         } catch (Throwable error) {
             return failure(context, Strings.MAIN_OP_SERVICE, error);
+        }
+    }
+
+    /** RemoteServer rides on ScrobbleService, so enabling it also starts the
+     * service when it is not running yet. Disabling only stops the server;
+     * the service keeps running for scrobbling. */
+    public static void setRemoteEnabled(Context context, boolean enabled) {
+        Prefs prefs = new Prefs(context);
+        prefs.putBoolean(Prefs.REMOTE_ENABLED, enabled);
+        if (enabled) RemotePairing.regenerate();
+        else RemotePairing.CODE.clear();
+        if (enabled && !prefs.getBoolean(Prefs.SERVICE_ENABLED)) {
+            sendService(context, Const.ACTION_START);
+        }
+        if (prefs.getBoolean(Prefs.SERVICE_ENABLED)) {
+            try {
+                context.startService(new Intent(context, ScrobbleService.class)
+                        .setAction(Const.ACTION_REMOTE));
+            } catch (Throwable error) {
+                Log.w(Const.TAG, "Unable to apply remote preference", error);
+            }
         }
     }
 

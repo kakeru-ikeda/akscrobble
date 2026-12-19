@@ -41,6 +41,8 @@ public final class ScrobblerTests {
         Sha256SinkTests.run();
         ScrobsignTests.run();
         LastfmCallTests.run();
+        RemoteRulesTests.run();
+        PairingTests.run();
         System.exit(TestKit.finish());
     }
 

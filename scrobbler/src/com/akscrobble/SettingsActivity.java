@@ -36,6 +36,7 @@ public final class SettingsActivity extends Activity {
 
         addAccountSection(screen.body);
         addScrobbleSection(screen.body);
+        addRemoteSection(screen.body);
         addDeviceSection(screen.body);
         addVersionSection(screen.body);
         updateRows();
@@ -81,6 +82,13 @@ public final class SettingsActivity extends Activity {
                 new View.OnClickListener() {
                     @Override public void onClick(View view) { showLanguageDialog(languageKeys); }
                 }).view);
+        body.addView(list);
+    }
+
+    private void addRemoteSection(LinearLayout body) {
+        body.addView(Ui.section(this, Ui.s(this, Strings.REMOTE_TITLE)));
+        LinearLayout list = Ui.list(this);
+        addNavigationRow(list, Strings.REMOTE_SETTINGS, RemoteActivity.class);
         body.addView(list);
     }
 
