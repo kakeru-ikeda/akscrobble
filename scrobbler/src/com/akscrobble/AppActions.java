@@ -109,25 +109,6 @@ public final class AppActions {
         } catch (Throwable ignored) { return false; }
     }
 
-    public static boolean canWriteSettings(Context context) {
-        return Build.VERSION.SDK_INT < 23 || Settings.System.canWrite(context);
-    }
-
-    /** Opens this app's write-settings screen; returns a message on failure. */
-    public static String requestWriteSettings(Activity activity) {
-        try {
-            Intent request = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                    Uri.parse("package:" + activity.getPackageName()));
-            ResolveInfo target = activity.getPackageManager().resolveActivity(request, 0);
-            if (target == null || isUnsupportedStub(target))
-                return Ui.s(activity, Strings.REMOTE_WRITE_UNSUPPORTED, activity.getPackageName());
-            activity.startActivity(request);
-            return null;
-        } catch (Throwable error) {
-            return failure(activity, Strings.MAIN_OP_PERMISSION, error);
-        }
-    }
-
     public static String saveDiagnosticDump(Context context) {
         ScrobbleDb db = new ScrobbleDb(context);
         try {

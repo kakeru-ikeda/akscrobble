@@ -29,8 +29,6 @@ public final class RemoteActivity extends Activity {
     private Ui.Row addressRow;
     private LinearLayout connections;
     private String renderedClients;
-    private Ui.Row darRow;
-    private TextView darAction;
     private Ui.Row batteryRow;
     private TextView batteryAction;
     private final Runnable tick = new Runnable() {
@@ -111,14 +109,9 @@ public final class RemoteActivity extends Activity {
     private void addPermissionSection(LinearLayout body) {
         body.addView(Ui.section(this, Ui.s(this, Strings.REMOTE_SEC_PERMISSIONS)));
         LinearLayout list = Ui.list(this);
-        darAction = action(Strings.REMOTE_ALLOW, new View.OnClickListener() {
-            @Override public void onClick(View view) {
-                showResult(AppActions.requestWriteSettings(RemoteActivity.this));
-            }
-        });
-        darRow = Ui.row(this, Ui.s(this, Strings.REMOTE_DAR_CONTROL), " ", null,
-                darAction, null);
-        Ui.addRow(list, darRow.view);
+        // Read-only: AOSP rejects DAR writes from non-privileged apps.
+        Ui.addRow(list, Ui.row(this, Ui.s(this, Strings.REMOTE_DAR_CONTROL),
+                Ui.s(this, Strings.REMOTE_DAR_UNAVAILABLE), null, null, null).view);
         batteryAction = action(Strings.REMOTE_EXCLUDE, new View.OnClickListener() {
             @Override public void onClick(View view) {
                 showResult(AppActions.requestBatteryExemption(RemoteActivity.this));
@@ -157,10 +150,6 @@ public final class RemoteActivity extends Activity {
 
         updateConnections(enabled);
 
-        boolean canWrite = AppActions.canWriteSettings(this);
-        darRow.subtitle.setText(Ui.s(this, canWrite
-                ? Strings.REMOTE_WRITE_GRANTED : Strings.REMOTE_WRITE_NOT_GRANTED));
-        darAction.setVisibility(canWrite ? View.GONE : View.VISIBLE);
         boolean exempt = AppActions.isBatteryExempt(this);
         batteryRow.subtitle.setText(Ui.s(this, exempt
                 ? Strings.REMOTE_EXCLUDED : Strings.REMOTE_NOT_EXCLUDED));
