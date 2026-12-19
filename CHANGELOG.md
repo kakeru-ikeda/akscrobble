@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.4.0](https://github.com/kakeru-ikeda/akscrobble/compare/v1.3.0...v1.4.0) (2026-12-19)
+
+
+### Features
+
+* **remote:** add Remote UI from mock v2 and code-based pairing ([0a3218c](https://github.com/kakeru-ikeda/akscrobble/commit/0a3218cdc9026acf39ea05088628fd195534fbbd))
+* **remote:** add RemoteServer for AKRemote clients (issue [#26](https://github.com/kakeru-ikeda/akscrobble/issues/26)) ([b792e38](https://github.com/kakeru-ikeda/akscrobble/commit/b792e38d84687047eb58bbbf8909bb9850ae05a5))
+* RemoteServer for AKRemote (issue [#26](https://github.com/kakeru-ikeda/akscrobble/issues/26)) ([1dbe9e0](https://github.com/kakeru-ikeda/akscrobble/commit/1dbe9e0994c9d11fb6fb7e71dc017f749fbf036b))
+
+
+### Bug Fixes
+
+* **remote:** align RemoteServer with the client API and harden it ([9aef1ac](https://github.com/kakeru-ikeda/akscrobble/commit/9aef1acee3985d7419b525418d222c431a863199))
+* **remote:** clarify the ja countdown label and accept a spaced pairing code ([4d9e29d](https://github.com/kakeru-ikeda/akscrobble/commit/4d9e29d7640b1514e69f9e400f86c290634e32fc))
+* **remote:** reject out-of-range volume and unverifiable jump index ([1530687](https://github.com/kakeru-ikeda/akscrobble/commit/1530687d315a71c2ec44779a2eb20108cbd1215d))
+* **remote:** remove the DAR row from Remote settings ([7cea045](https://github.com/kakeru-ikeda/akscrobble/commit/7cea045c66bc8beb8503eda31da3190b17145b41))
+* **remote:** show DAR control as not available in Remote settings ([5bdc35c](https://github.com/kakeru-ikeda/akscrobble/commit/5bdc35c8427850e505d0b9f7ec9c74758eefdff0))
+
+
+### CI
+
+* add signed-build workflow for on-device test builds (feature/remoteserver) ([f0e642f](https://github.com/kakeru-ikeda/akscrobble/commit/f0e642f64aeca7c8783873c6cc88060f69e0cb17))
+
 ## [1.3.0](https://github.com/kakeru-ikeda/akscrobble/compare/v1.2.1...v1.3.0) (2026-11-19)
 
 
