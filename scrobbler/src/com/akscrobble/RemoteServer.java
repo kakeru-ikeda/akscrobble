@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -96,6 +97,11 @@ public final class RemoteServer {
     private static final int MAX_CONNECTIONS = 24;
     private static final int MAX_SSE_CLIENTS = 6;
     private static final long SSE_HEARTBEAT_MS = 15000L;
+    private static final long MODE_STALE_MS = 3000L;
+    private static final long MODE_MIN_INTERVAL_MS = 1000L;
+    private static final long MODE_QUERY_TIMEOUT_MS = 1500L;
+    private static final long MODE_WAIT_MS = 500L;
+    private static final long MODE_POST_CONTROL_DELAY_MS = 1000L;
 
     private static volatile RemoteServer active;
 
@@ -107,6 +113,8 @@ public final class RemoteServer {
     private final Map<Socket, String> openSockets = new HashMap<Socket, String>();
     private final Object sseLock = new Object();
     private final Object formatLock = new Object();
+    private final Object modeLock = new Object();
+    private final Object modeControlLock = new Object();
     private final AtomicBoolean pushPending = new AtomicBoolean();
 
     private volatile boolean running;
@@ -124,6 +132,37 @@ public final class RemoteServer {
 
     private long formatMediaId = Long.MIN_VALUE;
     private String formatJson;
+
+    /** Guarded by modeLock. */
+    private PlayerLink modeLink;
+    /** Guarded by modeLock. */
+    private int modeGeneration = -1;
+    /** Guarded by modeLock; -1 means unknown. */
+    private int shuffleMode = -1;
+    /** Guarded by modeLock; -1 means unknown. */
+    private int repeatMode = -1;
+    /** Guarded by modeLock. */
+    private long modesAtElapsed = -1L;
+    /** Guarded by modeLock. */
+    private long modesVersion;
+    /** Guarded by modeLock. */
+    private long commandStamp;
+    /** Guarded by modeLock. */
+    private long queryCounter;
+    /** Guarded by modeLock; 0 means no query in flight. */
+    private long inFlightId;
+    /** Guarded by modeLock. */
+    private long inFlightStartedElapsed;
+    /** Guarded by modeLock. */
+    private long lastQueryElapsed = -1L;
+    /** Guarded by modeLock; elapsed time of the last successful mode command. */
+    private long lastCommandElapsed = -1L;
+    /** Guarded by modeLock. */
+    private boolean refreshPending;
+    /** Guarded by modeLock. */
+    private boolean deferredScheduled;
+    /** Guarded by modeLock. */
+    private long seenMediaId = Long.MIN_VALUE;
 
     public RemoteServer(Context context, Host host) {
         this.context = context.getApplicationContext();
@@ -283,6 +322,7 @@ public final class RemoteServer {
                 @Override public void run() {
                     pushPending.set(false);
                     try {
+                        pollModeTriggers();
                         if (running) broadcastStatus();
                     } catch (Throwable error) {
                         Log.w(Const.TAG, "RemoteServer push failed", error);
@@ -522,7 +562,7 @@ public final class RemoteServer {
             throw new HttpError(409, "unsupported_by_player");
         }
         MediaMetadata metadata = link.currentMetadata();
-        boolean ok;
+        boolean ok = false;
         if ("play".equals(action)) {
             ok = link.play();
         } else if ("pause".equals(action)) {
@@ -549,12 +589,270 @@ public final class RemoteServer {
             String mediaId = metadata == null ? null
                     : metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
             ok = link.playFromMediaId(mediaId == null ? "0" : mediaId, extras);
-        } else if ("shuffle".equals(action)) {
-            ok = link.sendCustomAction(RemoteRules.CUSTOM_SHUFFLE, null);
-        } else {
-            ok = link.sendCustomAction(RemoteRules.CUSTOM_REPEAT, null);
+        } else if ("shuffle".equals(action) || "repeat".equals(action)) {
+            controlMode(link, "shuffle".equals(action), command);
+            return;
         }
         if (!ok) throw new HttpError(503, "player_unavailable");
+    }
+
+    private void controlMode(PlayerLink link, boolean shuffle, RemoteRules.Command command)
+            throws HttpError {
+        synchronized (modeControlLock) {
+            int target;
+            if (command.mode != null) {
+                target = command.mode.intValue();
+            } else {
+                Integer current = awaitCurrentMode(link, shuffle);
+                if (current == null) throw new HttpError(503, "player_unavailable");
+                target = shuffle ? RemoteRules.nextShuffle(current.intValue())
+                        : RemoteRules.nextRepeat(current.intValue());
+            }
+            Bundle extras = new Bundle();
+            extras.putInt(shuffle ? RemoteRules.EXTRA_SHUFFLE : RemoteRules.EXTRA_REPEAT, target);
+            boolean ok = link.sendCustomAction(
+                    shuffle ? RemoteRules.CUSTOM_SHUFFLE : RemoteRules.CUSTOM_REPEAT, extras);
+            if (!ok) throw new HttpError(503, "player_unavailable");
+            recordCommandedMode(link, shuffle, target);
+        }
+        notifyChanged();
+        requestModeRefresh(link, false, MODE_POST_CONTROL_DELAY_MS);
+    }
+
+    private void recordCommandedMode(PlayerLink link, boolean shuffle, int target) {
+        synchronized (modeLock) {
+            syncModeLinkLocked(link);
+            if (shuffle) shuffleMode = target;
+            else repeatMode = target;
+            long now = SystemClock.elapsedRealtime();
+            modesAtElapsed = now;
+            lastCommandElapsed = now;
+            commandStamp++;
+            modesVersion++;
+            modeLock.notifyAll();
+        }
+    }
+
+    private Integer awaitCurrentMode(PlayerLink link, boolean shuffle) {
+        long startVersion;
+        synchronized (modeLock) {
+            syncModeLinkLocked(link);
+            startVersion = modesVersion;
+            long now = SystemClock.elapsedRealtime();
+            int cached = shuffle ? shuffleMode : repeatMode;
+            if (!RemoteRules.isStale(lastCommandElapsed, now, MODE_POST_CONTROL_DELAY_MS)
+                    && cached >= 0) {
+                return Integer.valueOf(cached);
+            }
+        }
+        requestModeRefresh(link, true, 0L);
+        synchronized (modeLock) {
+            long now = SystemClock.elapsedRealtime();
+            long deadline = now + MODE_WAIT_MS;
+            while (true) {
+                if (modesVersion != startVersion
+                        && link == modeLink
+                        && link.generation() == modeGeneration) {
+                    int value = shuffle ? shuffleMode : repeatMode;
+                    if (value >= 0) return Integer.valueOf(value);
+                }
+                long remaining = deadline - now;
+                if (remaining <= 0L) break;
+                try {
+                    modeLock.wait(remaining);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                now = SystemClock.elapsedRealtime();
+            }
+            if (!RemoteRules.isStale(modesAtElapsed, now, MODE_STALE_MS)
+                    && link == modeLink
+                    && link.generation() == modeGeneration) {
+                int value = shuffle ? shuffleMode : repeatMode;
+                if (value >= 0) return Integer.valueOf(value);
+            }
+            return null;
+        }
+    }
+
+    private boolean syncModeLinkLocked(PlayerLink link) {
+        int gen = link.generation();
+        if (link == modeLink && gen == modeGeneration) return false;
+        modeLink = link;
+        modeGeneration = gen;
+        shuffleMode = -1;
+        repeatMode = -1;
+        modesAtElapsed = -1L;
+        commandStamp++;
+        modesVersion++;
+        inFlightId = 0L;
+        refreshPending = false;
+        seenMediaId = Long.MIN_VALUE;
+        return true;
+    }
+
+    private void requestModeRefresh(final PlayerLink link, boolean bypassInterval,
+            long minDelayMs) {
+        ScheduledThreadPoolExecutor timer = watchdog;
+        if (!running || timer == null) return;
+        long delay = 0L;
+        boolean scheduleDeferred = false;
+        boolean startQuery = false;
+        long queryId = 0L;
+        int issuedGen = 0;
+        long issuedStamp = 0L;
+        synchronized (modeLock) {
+            long now = SystemClock.elapsedRealtime();
+            syncModeLinkLocked(link);
+            if (inFlightId != 0L && now - inFlightStartedElapsed >= MODE_QUERY_TIMEOUT_MS) {
+                inFlightId = 0L;
+            }
+            if (inFlightId != 0L) {
+                refreshPending = true;
+                return;
+            }
+            long intervalDelay = bypassInterval ? 0L
+                    : RemoteRules.throttleDelay(lastQueryElapsed, now, MODE_MIN_INTERVAL_MS);
+            long postControlDelay = RemoteRules.throttleDelay(
+                    lastCommandElapsed, now, MODE_POST_CONTROL_DELAY_MS);
+            delay = Math.max(minDelayMs, Math.max(intervalDelay, postControlDelay));
+            if (delay > 0L) {
+                refreshPending = true;
+                if (!deferredScheduled) {
+                    deferredScheduled = true;
+                    scheduleDeferred = true;
+                }
+            } else {
+                queryId = ++queryCounter;
+                inFlightId = queryId;
+                inFlightStartedElapsed = now;
+                lastQueryElapsed = now;
+                refreshPending = false;
+                issuedGen = modeGeneration;
+                issuedStamp = commandStamp;
+                startQuery = true;
+            }
+        }
+        if (scheduleDeferred) {
+            try {
+                timer.schedule(new Runnable() {
+                    @Override public void run() {
+                        synchronized (modeLock) {
+                            deferredScheduled = false;
+                        }
+                        runPendingModeRefresh();
+                    }
+                }, delay, TimeUnit.MILLISECONDS);
+            } catch (Throwable rejected) {
+                synchronized (modeLock) {
+                    deferredScheduled = false;
+                }
+            }
+            return;
+        }
+        if (startQuery) {
+            final long id = queryId;
+            final int gen = issuedGen;
+            final long stamp = issuedStamp;
+            try {
+                timer.schedule(new Runnable() {
+                    @Override public void run() {
+                        onModeQueryTimeout(id);
+                    }
+                }, MODE_QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) { }
+            boolean sent = link.sendCommand(RemoteRules.COMMAND_PREPARE, null,
+                    new ResultReceiver(null) {
+                        @Override
+                        protected void onReceiveResult(int resultCode, Bundle resultData) {
+                            onModesReply(id, gen, stamp, resultCode, resultData);
+                        }
+                    });
+            if (!sent) {
+                synchronized (modeLock) {
+                    if (inFlightId == id) inFlightId = 0L;
+                }
+            }
+        }
+    }
+
+    private void runPendingModeRefresh() {
+        synchronized (modeLock) {
+            if (!refreshPending) return;
+        }
+        String pkg = host.activePackage();
+        PlayerLink link = pkg == null ? null : host.link(pkg);
+        if (Const.PKG_AKMUSIC.equals(pkg) && link != null && link.isConnected()) {
+            requestModeRefresh(link, false, 0L);
+        } else {
+            synchronized (modeLock) {
+                refreshPending = false;
+            }
+        }
+    }
+
+    private void onModeQueryTimeout(long id) {
+        boolean pending;
+        synchronized (modeLock) {
+            if (inFlightId == id) inFlightId = 0L;
+            pending = refreshPending;
+        }
+        if (pending) runPendingModeRefresh();
+    }
+
+    private void onModesReply(long id, int gen, long stamp, int code, Bundle data) {
+        boolean valid = false;
+        int s = -1;
+        int r = -1;
+        if (code == 0 && data != null) {
+            try {
+                if (data.containsKey(RemoteRules.EXTRA_SHUFFLE)
+                        && data.containsKey(RemoteRules.EXTRA_REPEAT)) {
+                    s = data.getInt(RemoteRules.EXTRA_SHUFFLE, -1);
+                    r = data.getInt(RemoteRules.EXTRA_REPEAT, -1);
+                    valid = RemoteRules.validShuffle(s) && RemoteRules.validRepeat(r);
+                }
+            } catch (Throwable ignored) {
+                valid = false;
+            }
+        }
+        boolean changed = false;
+        boolean pending;
+        synchronized (modeLock) {
+            boolean accept = RemoteRules.acceptModeReply(
+                    id, inFlightId, gen, modeGeneration, stamp, commandStamp);
+            if (inFlightId == id) inFlightId = 0L;
+            if (accept && valid) {
+                changed = s != shuffleMode || r != repeatMode;
+                shuffleMode = s;
+                repeatMode = r;
+                modesAtElapsed = SystemClock.elapsedRealtime();
+                modesVersion++;
+            }
+            modeLock.notifyAll();
+            pending = refreshPending;
+        }
+        if (changed) notifyChanged();
+        if (pending) runPendingModeRefresh();
+    }
+
+    private void pollModeTriggers() {
+        String pkg = host.activePackage();
+        if (!Const.PKG_AKMUSIC.equals(pkg)) return;
+        PlayerLink link = host.link(pkg);
+        if (link == null || !link.isConnected()) return;
+        MediaMetadata md = link.currentMetadata();
+        long mid = md == null ? -1L : mediaId(md);
+        boolean need;
+        synchronized (modeLock) {
+            need = syncModeLinkLocked(link);
+            if (mid != seenMediaId) {
+                seenMediaId = mid;
+                need = true;
+            }
+        }
+        if (need) requestModeRefresh(link, false, 0L);
     }
 
     private void setVolume(long value) throws HttpError {
@@ -780,9 +1078,42 @@ public final class RemoteServer {
         json.append(',');
         stringField(json, "deviceName", FormatRules.deviceName(deviceNameSetting(), Build.MODEL));
         json.append(',');
+        appendModesJson(json, pkg, link, connected);
+        json.append(',');
         numberField(json, "serverTimeMs", System.currentTimeMillis());
         json.append('}');
         return json.toString();
+    }
+
+    private void appendModesJson(StringBuilder json, String pkg, PlayerLink link,
+            boolean connected) {
+        if (!Const.PKG_AKMUSIC.equals(pkg) || link == null || !connected) {
+            appendJsonString(json, "shuffleMode");
+            json.append(":null,");
+            appendJsonString(json, "repeatMode");
+            json.append(":null");
+            return;
+        }
+        int s = -1;
+        int r = -1;
+        boolean needRefresh;
+        synchronized (modeLock) {
+            if (link == modeLink && link.generation() == modeGeneration) {
+                s = shuffleMode;
+                r = repeatMode;
+            }
+            long now = SystemClock.elapsedRealtime();
+            needRefresh = RemoteRules.isStale(modesAtElapsed, now, MODE_STALE_MS)
+                    && RemoteRules.isStale(lastQueryElapsed, now, MODE_STALE_MS);
+        }
+        appendJsonString(json, "shuffleMode");
+        json.append(':').append(s < 0 ? "null" : Integer.toString(s));
+        json.append(',');
+        appendJsonString(json, "repeatMode");
+        json.append(':').append(r < 0 ? "null" : Integer.toString(r));
+        if (needRefresh) {
+            requestModeRefresh(link, false, 0L);
+        }
     }
 
     private String buildBatteryJson() {
