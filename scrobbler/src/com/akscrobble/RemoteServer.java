@@ -83,11 +83,6 @@ public final class RemoteServer {
     private static final String NSD_SERVICE_NAME = "AKScrobble";
     private static final String NSD_SERVICE_TYPE = "_akscrobble._tcp";
     private static final String TOKEN_HEADER = "x-akremote-token";
-    private static final String CUSTOM_SHUFFLE = "CUSTOM_ACTION_PLAY_SUFFLE_MODE";
-    private static final String CUSTOM_REPEAT = "CUSTOM_ACTION_PLAY_REPEAT_MODE";
-    private static final String EXTRA_JUMP_INDEX = "CONTROLL_ACTION_OPTON";
-    private static final String DAR_ENABLE = "dar_enable";
-    private static final String DAR_OPTION = "dar_option";
     private static final int MAX_HEADER_BYTES = 16384;
     private static final int MAX_BODY_BYTES = 65536;
     private static final int SOCKET_TIMEOUT_MS = 10000;
@@ -474,18 +469,20 @@ public final class RemoteServer {
         } else if ("jumpToIndex".equals(action)) {
             long numTracks = metadata == null ? 0L
                     : metadata.getLong(MediaMetadata.METADATA_KEY_NUM_TRACKS);
-            if (numTracks > 0L && command.value >= numTracks) {
+            // Never hand AKMusic an index that cannot be checked.
+            if (numTracks <= 0L) throw new HttpError(409, "track_count_unknown");
+            if (command.value >= numTracks) {
                 throw new HttpError(400, "index_out_of_range");
             }
             Bundle extras = new Bundle();
-            extras.putInt(EXTRA_JUMP_INDEX, (int) command.value);
+            extras.putInt(RemoteRules.EXTRA_JUMP_INDEX, (int) command.value);
             String mediaId = metadata == null ? null
                     : metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
             ok = link.playFromMediaId(mediaId == null ? "0" : mediaId, extras);
         } else if ("shuffle".equals(action)) {
-            ok = link.sendCustomAction(CUSTOM_SHUFFLE, null);
+            ok = link.sendCustomAction(RemoteRules.CUSTOM_SHUFFLE, null);
         } else {
-            ok = link.sendCustomAction(CUSTOM_REPEAT, null);
+            ok = link.sendCustomAction(RemoteRules.CUSTOM_REPEAT, null);
         }
         if (!ok) throw new HttpError(503, "player_unavailable");
     }
@@ -494,9 +491,11 @@ public final class RemoteServer {
         AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         if (audio == null) throw new HttpError(503, "audio_unavailable");
         int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        if (!RemoteRules.volumeInRange(value, max)) {
+            throw new HttpError(400, "value_out_of_range");
+        }
         try {
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC,
-                    (int) RemoteRules.clamp(value, 0L, max), 0);
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, (int) value, 0);
         } catch (SecurityException error) {
             throw new HttpError(403, "volume_not_permitted");
         }
@@ -509,11 +508,11 @@ public final class RemoteServer {
         try {
             ContentResolver resolver = context.getContentResolver();
             if (command.darEnabled != null) {
-                Settings.System.putInt(resolver, DAR_ENABLE,
+                Settings.System.putInt(resolver, RemoteRules.DAR_ENABLE,
                         command.darEnabled.booleanValue() ? 1 : 0);
             }
             if (command.darOption != null) {
-                Settings.System.putInt(resolver, DAR_OPTION, command.darOption.intValue());
+                Settings.System.putInt(resolver, RemoteRules.DAR_OPTION, command.darOption.intValue());
             }
         } catch (SecurityException error) {
             throw new HttpError(403, "write_settings_rejected");
@@ -725,8 +724,8 @@ public final class RemoteServer {
     private String buildDarJson() {
         try {
             ContentResolver resolver = context.getContentResolver();
-            int enabled = Settings.System.getInt(resolver, DAR_ENABLE);
-            int option = Settings.System.getInt(resolver, DAR_OPTION);
+            int enabled = Settings.System.getInt(resolver, RemoteRules.DAR_ENABLE);
+            int option = Settings.System.getInt(resolver, RemoteRules.DAR_OPTION);
             return "{\"enabled\":" + (enabled != 0) + ",\"option\":" + option + "}";
         } catch (Settings.SettingNotFoundException missing) {
             return null;

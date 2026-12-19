@@ -6,6 +6,13 @@ import java.util.Map;
 
 /** Android-free decisions of the AKRemote server (see akremote docs/api.md). */
 public final class RemoteRules {
+    // Real AKMusic / firmware keys. The misspellings are intentional: do not fix.
+    public static final String CUSTOM_SHUFFLE = "CUSTOM_ACTION_PLAY_SUFFLE_MODE";
+    public static final String CUSTOM_REPEAT = "CUSTOM_ACTION_PLAY_REPEAT_MODE";
+    public static final String EXTRA_JUMP_INDEX = "CONTROLL_ACTION_OPTON";
+    public static final String DAR_ENABLE = "dar_enable";
+    public static final String DAR_OPTION = "dar_option";
+
     /** A validated /api/control request. When error is set nothing may run. */
     public static final class Command {
         public final String error;
@@ -64,6 +71,11 @@ public final class RemoteRules {
             return new Command(null, action, 0L, enabled, option);
         }
         return fail("unknown_action");
+    }
+
+    /** A wrong volume is never rounded to the maximum; it is rejected. */
+    public static boolean volumeInRange(long value, long max) {
+        return value >= 0L && value <= max;
     }
 
     public static long clamp(long value, long min, long max) {

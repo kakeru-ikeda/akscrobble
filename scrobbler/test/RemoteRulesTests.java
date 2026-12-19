@@ -27,6 +27,16 @@ final class RemoteRulesTests {
         TestKit.eq("setDar option range", "invalid_dar_option",
                 parse("action", "setDar", "darOption", Long.valueOf(7L)).error);
 
+        TestKit.check("volume bounds", RemoteRules.volumeInRange(0L, 150L)
+                && RemoteRules.volumeInRange(150L, 150L)
+                && !RemoteRules.volumeInRange(151L, 150L)
+                && !RemoteRules.volumeInRange(-1L, 150L));
+        TestKit.eq("jump extra key", "CONTROLL_ACTION_OPTON", RemoteRules.EXTRA_JUMP_INDEX);
+        TestKit.eq("shuffle action", "CUSTOM_ACTION_PLAY_SUFFLE_MODE", RemoteRules.CUSTOM_SHUFFLE);
+        TestKit.eq("repeat action", "CUSTOM_ACTION_PLAY_REPEAT_MODE", RemoteRules.CUSTOM_REPEAT);
+        TestKit.eq("DAR enable key", "dar_enable", RemoteRules.DAR_ENABLE);
+        TestKit.eq("DAR option key", "dar_option", RemoteRules.DAR_OPTION);
+
         TestKit.eq("playing position advances", Long.valueOf(13000L), Long.valueOf(
                 RemoteRules.currentPosition(10000L, 100L, 3100L, 1f, true, 60000L)));
         TestKit.eq("paused position holds", Long.valueOf(10000L), Long.valueOf(
