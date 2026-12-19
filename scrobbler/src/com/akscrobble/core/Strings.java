@@ -343,7 +343,7 @@ public final class Strings {
         {REMOTE_CLIENT_ONE, "{0} 台接続中", "{0} client connected", "{0}대 연결됨"},
         {REMOTE_CLIENT_MANY, "{0} 台接続中", "{0} clients connected", "{0}대 연결됨"},
         {REMOTE_SEC_PAIRING, "ペアリング", "Pairing", "페어링"},
-        {REMOTE_EXPIRES, "有効期限 {0}", "Expires in {0}", "{0} 후 만료"},
+        {REMOTE_EXPIRES, "残り {0}", "Expires in {0}", "{0} 후 만료"},
         {REMOTE_REGENERATE, "再生成", "Regenerate", "재생성"},
         {REMOTE_SEC_CONNECTION, "接続", "Connection", "연결"},
         {REMOTE_ADDRESS, "アドレス", "Address", "주소"},

@@ -430,7 +430,7 @@ public final class RemoteServer {
         }
         Object code = request.get("code");
         String token = code instanceof String
-                ? RemotePairing.pair(context, (String) code, name) : null;
+                ? RemotePairing.pair(context, ((String) code).replace(" ", ""), name) : null;
         if (token == null) {
             sendJson(out, 403, errorJson("invalid_code"));
             return;
