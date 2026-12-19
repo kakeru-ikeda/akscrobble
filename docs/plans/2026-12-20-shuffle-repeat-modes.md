@@ -1,7 +1,7 @@
 # AKRemote の shuffle / repeat を正しく切り替え、現在のモードを status に出す
 
 要件の出典: GitHub issue #31 (設計は決定済み。この計画は再設計しない)。ブランチ `fix/shuffle-repeat-modes`
-(`feature/remoteserver` から分岐)。実機は使えないので、検証はすべて `verify/run_all.sh` で行う。
+(`origin/main` 886fcca ベース。PR 先は main)。実機は使えないので、検証はすべて `verify/run_all.sh` で行う。
 
 ## Open questions
 
@@ -307,7 +307,7 @@
      - ロックの外で、`need` なら `requestModeRefresh(link, false, 0)` を呼ぶ。
      - `notifyChanged()` が pusher に投げる Runnable の中で、`pushPending.set(false)` の直後、`if (running) broadcastStatus();` の前に呼ぶ。
        既存の try ブロックの内側に置き、例外は既存の catch で拾わせる。
-  9. `buildStatusJson()` で、`"format"` の直後・`"serverTimeMs"` の前に次を追加する:
+  9. `buildStatusJson()` で、`"deviceName"` の後・`"serverTimeMs"` の前に次を追加する:
      ```
      ,"shuffleMode":<0|1|null>,"repeatMode":<0|1|2|null>
      ```
