@@ -128,49 +128,56 @@ public final class PlayerLink {
     public boolean play() {
         MediaController.TransportControls controls = controls();
         if (controls == null) return false;
-        controls.play();
+        try { controls.play(); }
+        catch (Throwable error) { return false; }
         return true;
     }
 
     public boolean pause() {
         MediaController.TransportControls controls = controls();
         if (controls == null) return false;
-        controls.pause();
+        try { controls.pause(); }
+        catch (Throwable error) { return false; }
         return true;
     }
 
     public boolean skipToNext() {
         MediaController.TransportControls controls = controls();
         if (controls == null) return false;
-        controls.skipToNext();
+        try { controls.skipToNext(); }
+        catch (Throwable error) { return false; }
         return true;
     }
 
     public boolean skipToPrevious() {
         MediaController.TransportControls controls = controls();
         if (controls == null) return false;
-        controls.skipToPrevious();
+        try { controls.skipToPrevious(); }
+        catch (Throwable error) { return false; }
         return true;
     }
 
     public boolean seekTo(long positionMs) {
         MediaController.TransportControls controls = controls();
         if (controls == null) return false;
-        controls.seekTo(positionMs);
+        try { controls.seekTo(positionMs); }
+        catch (Throwable error) { return false; }
         return true;
     }
 
     public boolean playFromMediaId(String mediaId, Bundle extras) {
         MediaController.TransportControls controls = controls();
         if (controls == null) return false;
-        controls.playFromMediaId(mediaId, extras);
+        try { controls.playFromMediaId(mediaId, extras); }
+        catch (Throwable error) { return false; }
         return true;
     }
 
     public boolean sendCustomAction(String action, Bundle extras) {
         MediaController.TransportControls controls = controls();
         if (controls == null) return false;
-        controls.sendCustomAction(action, extras);
+        try { controls.sendCustomAction(action, extras); }
+        catch (Throwable error) { return false; }
         return true;
     }
 

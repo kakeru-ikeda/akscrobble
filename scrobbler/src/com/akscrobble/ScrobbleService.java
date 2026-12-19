@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Source toggles write Prefs.sourceEnabledKey before sending ACTION_SOURCES.
  * The service applies the changed source without restarting. */
@@ -36,7 +37,10 @@ public final class ScrobbleService extends Service
     private final Map<String, PlayTracker> trackers =
             new LinkedHashMap<String, PlayTracker>();
     private final Map<String, TrackInfo> latestTracks =
-            new LinkedHashMap<String, TrackInfo>();
+            new ConcurrentHashMap<String, TrackInfo>();
+    /** Immutable copy of playerLinks for RemoteServer threads. */
+    private volatile Map<String, PlayerLink> remoteLinks =
+            new LinkedHashMap<String, PlayerLink>();
     private volatile String activePkg;
     private RemoteServer remoteServer;
     private volatile Sanitizer sanitizer;
@@ -133,6 +137,7 @@ public final class ScrobbleService extends Service
             link.stop();
         }
         playerLinks.clear();
+        remoteLinks = new LinkedHashMap<String, PlayerLink>();
         trackers.clear();
         if (sender != null) sender.close();
         if (database != null) database.close();
@@ -275,7 +280,6 @@ public final class ScrobbleService extends Service
             if (link != null) link.stop();
             latestTracks.remove(pkg);
             if (pkg.equals(activePkg)) activePkg = null;
-            notifyRemoteChanged();
             PlayTracker tracker = trackers.remove(pkg);
             if (tracker != null) {
                 tracker.onDisconnected(System.currentTimeMillis(),
@@ -298,22 +302,23 @@ public final class ScrobbleService extends Service
             playerLinks.put(pkg, link);
             link.start();
         }
+        remoteLinks = new LinkedHashMap<String, PlayerLink>(playerLinks);
+        notifyRemoteChanged();
     }
 
     // ---- RemoteServer lifecycle and Host ----
 
     private void syncRemoteServer() {
         boolean enabled = new Prefs(this).getBoolean(Prefs.REMOTE_ENABLED);
-        if (enabled && remoteServer == null) {
-            remoteServer = new RemoteServer(this, this);
-            remoteServer.start();
-        } else if (!enabled && remoteServer != null) {
+        if (remoteServer != null
+                && (!enabled || remoteServer.port() != RemoteServer.configuredPort(this))) {
             remoteServer.stop();
             remoteServer = null;
-        } else if (enabled && remoteServer.port() != RemoteServer.configuredPort(this)) {
-            remoteServer.stop();
-            remoteServer = new RemoteServer(this, this);
-            remoteServer.start();
+        }
+        if (enabled && remoteServer == null) {
+            RemoteServer server = new RemoteServer(this, this);
+            // Keep nothing on a bind failure so that the next sync retries.
+            if (server.start()) remoteServer = server;
         }
     }
 
@@ -324,22 +329,23 @@ public final class ScrobbleService extends Service
 
     @Override
     public String activePackage() {
-        if (activePkg != null && playerLinks.containsKey(activePkg)) return activePkg;
-        for (Map.Entry<String, PlayerLink> entry : playerLinks.entrySet()) {
+        Map<String, PlayerLink> links = remoteLinks;
+        String preferred = activePkg;
+        PlayerLink link = preferred == null ? null : links.get(preferred);
+        if (link != null && link.isConnected()) return preferred;
+        for (Map.Entry<String, PlayerLink> entry : links.entrySet()) {
             if (entry.getValue().isConnected()) return entry.getKey();
         }
-        return activePkg;
+        return link == null ? null : preferred;
     }
 
     @Override
-    public PlayerLink activeLink() {
-        String pkg = activePackage();
-        return pkg == null ? null : playerLinks.get(pkg);
+    public PlayerLink link(String pkg) {
+        return remoteLinks.get(pkg);
     }
 
     @Override
-    public TrackInfo activeTrack() {
-        String pkg = activePackage();
-        return pkg == null ? null : latestTracks.get(pkg);
+    public TrackInfo track(String pkg) {
+        return latestTracks.get(pkg);
     }
 }

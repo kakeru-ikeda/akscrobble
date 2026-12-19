@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.database.ContentObserver;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.media.AudioManager;
@@ -17,11 +18,15 @@ import android.net.nsd.NsdServiceInfo;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
 
 import com.akscrobble.core.Const;
+import com.akscrobble.core.RemoteRules;
 import com.akscrobble.core.TrackInfo;
 import com.akscrobble.core.update.MiniJson;
 
@@ -41,26 +46,36 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Minimal LAN HTTP server that lets AKRemote clients see and control the
  * player AKScrobble is currently linked to. Plain ServerSocket based, no
- * external dependencies. All /api/ endpoints require the pairing token in
- * the X-AKRemote-Token header. Started and stopped by ScrobbleService;
+ * external dependencies. Only private-network peers are accepted and every
+ * request requires the pairing token in the X-AKRemote-Token header. Started and stopped by ScrobbleService;
  * fully off unless Prefs.REMOTE_ENABLED is set.
  */
 public final class RemoteServer {
     /** Supplies the server with the currently active player link. */
     public interface Host {
+        /** Called from server threads; all three must be thread safe. */
         String activePackage();
-        PlayerLink activeLink();
-        TrackInfo activeTrack();
+        PlayerLink link(String pkg);
+        TrackInfo track(String pkg);
     }
 
     public static final int DEFAULT_PORT = 8765;
@@ -75,24 +90,36 @@ public final class RemoteServer {
     private static final String DAR_OPTION = "dar_option";
     private static final int MAX_HEADER_BYTES = 16384;
     private static final int MAX_BODY_BYTES = 65536;
-    private static final int SOCKET_TIMEOUT_MS = 30000;
+    private static final int SOCKET_TIMEOUT_MS = 10000;
+    private static final long REQUEST_DEADLINE_MS = 20000L;
+    private static final long SSE_WRITE_DEADLINE_MS = 10000L;
+    private static final int MAX_CONNECTIONS = 24;
+    private static final int MAX_SSE_CLIENTS = 6;
     private static final long SSE_HEARTBEAT_MS = 15000L;
 
     private final Context context;
     private final Host host;
     private final int port;
     private final String token;
-    private final ExecutorService pool;
     private final List<SseClient> sseClients = new ArrayList<SseClient>();
+    private final Set<Socket> openSockets = new HashSet<Socket>();
+    private final Object sseLock = new Object();
+    private final Object formatLock = new Object();
+    private final AtomicBoolean pushPending = new AtomicBoolean();
 
     private volatile boolean running;
     private ServerSocket serverSocket;
-    private Thread acceptThread;
+    private volatile ExecutorService pool;
+    private volatile ExecutorService pusher;
+    private volatile ScheduledThreadPoolExecutor watchdog;
+    private ContentObserver settingsObserver;
     private NsdManager nsdManager;
     private NsdManager.RegistrationListener nsdListener;
 
-    private long artMediaId = Long.MIN_VALUE;
-    private byte[] artBytes;
+    /** Guarded by sseLock: the latest pushed status and its sequence number. */
+    private String latestStatus;
+    private long statusVersion;
+
     private long formatMediaId = Long.MIN_VALUE;
     private String formatJson;
 
@@ -101,13 +128,6 @@ public final class RemoteServer {
         this.host = host;
         this.port = configuredPort(context);
         this.token = token(context);
-        this.pool = Executors.newCachedThreadPool(new ThreadFactory() {
-            @Override public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "akremote-http");
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
     }
 
     public int port() {
@@ -158,69 +178,115 @@ public final class RemoteServer {
         return fallback == null ? "0.0.0.0" : fallback;
     }
 
-    public synchronized void start() {
-        if (running) return;
+    /** Returns false when the port cannot be bound. */
+    public synchronized boolean start() {
+        if (running) return true;
+        final ServerSocket socket;
         try {
-            ServerSocket socket = new ServerSocket();
+            socket = new ServerSocket();
             socket.setReuseAddress(true);
             socket.bind(new InetSocketAddress(port));
-            serverSocket = socket;
         } catch (IOException error) {
             Log.e(Const.TAG, "RemoteServer failed to bind port " + port, error);
-            return;
+            StatusBus.put("remote", "error");
+            return false;
         }
+        serverSocket = socket;
+        ThreadFactory threads = new ThreadFactory() {
+            @Override public Thread newThread(Runnable runnable) {
+                Thread thread = new Thread(runnable, "akremote-worker");
+                thread.setDaemon(true);
+                return thread;
+            }
+        };
+        pool = new ThreadPoolExecutor(0, MAX_CONNECTIONS, 60L, TimeUnit.SECONDS,
+                new SynchronousQueue<Runnable>(), threads);
+        pusher = Executors.newSingleThreadExecutor(threads);
+        watchdog = new ScheduledThreadPoolExecutor(1, threads);
+        watchdog.setRemoveOnCancelPolicy(true);
         running = true;
-        acceptThread = new Thread(new Runnable() {
+        Thread acceptThread = new Thread(new Runnable() {
             @Override public void run() {
-                acceptLoop();
+                acceptLoop(socket);
             }
         }, "akremote-accept");
         acceptThread.setDaemon(true);
         acceptThread.start();
+        // Volume and DAR live in Settings.System and fire no player callback.
+        settingsObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+            @Override public void onChange(boolean selfChange) {
+                notifyChanged();
+            }
+        };
+        context.getContentResolver().registerContentObserver(
+                Settings.System.CONTENT_URI, true, settingsObserver);
         registerNsd();
         StatusBus.put("remote", "on");
         StatusBus.put("remote_addr", "http://" + localIpv4() + ":" + port);
         Log.i(Const.TAG, "RemoteServer listening on port " + port);
+        return true;
     }
 
     public synchronized void stop() {
         if (!running) return;
         running = false;
         unregisterNsd();
-        if (serverSocket != null) {
-            try { serverSocket.close(); } catch (IOException ignored) { }
-            serverSocket = null;
-        }
-        synchronized (sseClients) {
+        context.getContentResolver().unregisterContentObserver(settingsObserver);
+        try { serverSocket.close(); } catch (IOException ignored) { }
+        synchronized (sseLock) {
             for (SseClient client : sseClients) client.close();
             sseClients.clear();
+            sseLock.notifyAll();
+        }
+        synchronized (openSockets) {
+            for (Socket socket : openSockets) closeQuietly(socket);
+            openSockets.clear();
         }
         pool.shutdownNow();
+        pusher.shutdownNow();
+        watchdog.shutdownNow();
         StatusBus.put("remote", "off");
         StatusBus.remove("remote_addr");
         Log.i(Const.TAG, "RemoteServer stopped");
     }
 
-    /** Pushes a fresh status event to all SSE subscribers (async). */
+    /** Pushes a fresh status event to all SSE subscribers (async, coalesced). */
     public void notifyChanged() {
-        if (!running) return;
+        ExecutorService executor = pusher;
+        if (!running || executor == null || !pushPending.compareAndSet(false, true)) return;
         try {
-            pool.execute(new Runnable() {
+            executor.execute(new Runnable() {
                 @Override public void run() {
-                    if (running) broadcastStatus();
+                    pushPending.set(false);
+                    try {
+                        if (running) broadcastStatus();
+                    } catch (Throwable error) {
+                        Log.w(Const.TAG, "RemoteServer push failed", error);
+                    }
                 }
             });
-        } catch (Throwable ignored) { }
+        } catch (Throwable rejected) {
+            pushPending.set(false);
+        }
     }
 
-    private void acceptLoop() {
-        while (running) {
+    private void acceptLoop(ServerSocket server) {
+        while (running && !server.isClosed()) {
             final Socket client;
             try {
-                client = serverSocket.accept();
+                client = server.accept();
             } catch (IOException error) {
-                if (running) Log.w(Const.TAG, "RemoteServer accept failed", error);
-                return;
+                if (!running || server.isClosed()) return;
+                Log.w(Const.TAG, "RemoteServer accept failed", error);
+                SystemClock.sleep(1000L);
+                continue;
+            }
+            if (!RemoteRules.isLanPeer(client.getInetAddress())) {
+                closeQuietly(client);
+                continue;
+            }
+            synchronized (openSockets) {
+                openSockets.add(client);
             }
             try {
                 pool.execute(new Runnable() {
@@ -229,17 +295,39 @@ public final class RemoteServer {
                     }
                 });
             } catch (Throwable rejected) {
-                try { client.close(); } catch (IOException ignored) { }
+                release(client);
             }
         }
     }
 
+    private void release(Socket client) {
+        synchronized (openSockets) {
+            openSockets.remove(client);
+        }
+        closeQuietly(client);
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try { socket.close(); } catch (IOException ignored) { }
+    }
+
+    /** Closes the socket if the guarded I/O does not finish in time. */
+    private ScheduledFuture<?> deadline(final Socket socket, long delayMs) {
+        return watchdog.schedule(new Runnable() {
+            @Override public void run() {
+                closeQuietly(socket);
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
+    }
+
     private void handle(Socket client) {
+        ScheduledFuture<?> timeout = null;
         try {
+            timeout = deadline(client, REQUEST_DEADLINE_MS);
             client.setSoTimeout(SOCKET_TIMEOUT_MS);
             InputStream in = new BufferedInputStream(client.getInputStream());
             OutputStream out = client.getOutputStream();
-            String requestLine = readLine(in);
+            String requestLine = readLine(in, MAX_HEADER_BYTES);
             if (requestLine == null) return;
             String[] parts = requestLine.split(" ");
             if (parts.length < 2) {
@@ -260,8 +348,7 @@ public final class RemoteServer {
                 path = target.substring(0, q);
                 query = target.substring(q + 1);
             }
-            if (path.startsWith("/api/")
-                    && !tokenMatches(headers.get(TOKEN_HEADER))) {
+            if (!tokenMatches(headers.get(TOKEN_HEADER))) {
                 sendJson(out, 401, errorJson("unauthorized"));
                 return;
             }
@@ -272,6 +359,7 @@ public final class RemoteServer {
                 if (art == null) sendJson(out, 404, errorJson("no_art"));
                 else sendBytes(out, 200, "image/jpeg", art);
             } else if ("GET".equals(method) && "/api/events".equals(path)) {
+                timeout.cancel(false);
                 serveEvents(client, out);
             } else if ("POST".equals(method) && "/api/control".equals(path)) {
                 handleControl(in, out, headers);
@@ -293,7 +381,8 @@ public final class RemoteServer {
                 sendJson(client.getOutputStream(), 500, errorJson("internal_error"));
             } catch (Throwable ignored) { }
         } finally {
-            try { client.close(); } catch (IOException ignored) { }
+            if (timeout != null) timeout.cancel(false);
+            release(client);
         }
     }
 
@@ -305,7 +394,11 @@ public final class RemoteServer {
             try { length = Integer.parseInt(lengthHeader.trim()); }
             catch (NumberFormatException ignored) { length = -1; }
         }
-        if (length < 0 || length > MAX_BODY_BYTES) {
+        if (length < 0) {
+            sendJson(out, 400, errorJson("bad_request"));
+            return;
+        }
+        if (length > MAX_BODY_BYTES) {
             sendJson(out, 413, errorJson("body_too_large"));
             return;
         }
@@ -315,6 +408,10 @@ public final class RemoteServer {
             int n = in.read(body, read, length - read);
             if (n < 0) break;
             read += n;
+        }
+        if (read < length) {
+            sendJson(out, 400, errorJson("bad_request"));
+            return;
         }
         Object parsed;
         try {
@@ -330,37 +427,36 @@ public final class RemoteServer {
         @SuppressWarnings("unchecked")
         Map<String, Object> request = (Map<String, Object>) parsed;
         try {
-            doControl(request);
+            doControl(RemoteRules.parse(request));
         } catch (HttpError error) {
             sendJson(out, error.code, errorJson(error.error));
             return;
         }
-        sendJson(out, 200, buildStatusJson());
+        sendJson(out, 200, "{\"ok\":true}");
     }
 
-    private void doControl(Map<String, Object> request) throws HttpError {
-        Object rawAction = request.get("action");
-        if (!(rawAction instanceof String)) throw new HttpError(400, "missing_action");
-        String action = (String) rawAction;
+    private void doControl(RemoteRules.Command command) throws HttpError {
+        if (command.error != null) throw new HttpError(400, command.error);
+        String action = command.action;
         if ("setDar".equals(action)) {
-            setDar(request);
+            setDar(command);
             return;
         }
         if ("setVolume".equals(action)) {
-            Long value = numberValue(request.get("value"));
-            if (value == null) throw new HttpError(400, "missing_value");
-            AudioManager audio = (AudioManager)
-                    context.getSystemService(Context.AUDIO_SERVICE);
-            if (audio == null) throw new HttpError(503, "audio_unavailable");
-            int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            int clamped = (int) Math.max(0L, Math.min((long) max, value.longValue()));
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0);
+            setVolume(command.value);
             return;
         }
-        PlayerLink link = host.activeLink();
+        String pkg = host.activePackage();
+        PlayerLink link = pkg == null ? null : host.link(pkg);
         if (link == null || !link.isConnected()) {
             throw new HttpError(503, "player_unavailable");
         }
+        boolean akMusicOnly = "jumpToIndex".equals(action) || "shuffle".equals(action)
+                || "repeat".equals(action);
+        if (akMusicOnly && !Const.PKG_AKMUSIC.equals(pkg)) {
+            throw new HttpError(409, "unsupported_by_player");
+        }
+        MediaMetadata metadata = link.currentMetadata();
         boolean ok;
         if ("play".equals(action)) {
             ok = link.play();
@@ -371,154 +467,182 @@ public final class RemoteServer {
         } else if ("prev".equals(action)) {
             ok = link.skipToPrevious();
         } else if ("seek".equals(action)) {
-            Long position = numberValue(request.get("positionMs"));
-            if (position == null) throw new HttpError(400, "missing_position_ms");
-            ok = link.seekTo(position.longValue());
+            long duration = metadata == null ? 0L
+                    : metadata.getLong(MediaMetadata.METADATA_KEY_DURATION);
+            ok = link.seekTo(RemoteRules.clamp(command.value, 0L,
+                    duration > 0L ? duration : Long.MAX_VALUE));
         } else if ("jumpToIndex".equals(action)) {
-            Long index = numberValue(request.get("index"));
-            if (index == null) throw new HttpError(400, "missing_index");
+            long numTracks = metadata == null ? 0L
+                    : metadata.getLong(MediaMetadata.METADATA_KEY_NUM_TRACKS);
+            if (numTracks > 0L && command.value >= numTracks) {
+                throw new HttpError(400, "index_out_of_range");
+            }
             Bundle extras = new Bundle();
-            extras.putInt(EXTRA_JUMP_INDEX, index.intValue());
-            String mediaId = currentMediaIdString(link);
+            extras.putInt(EXTRA_JUMP_INDEX, (int) command.value);
+            String mediaId = metadata == null ? null
+                    : metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
             ok = link.playFromMediaId(mediaId == null ? "0" : mediaId, extras);
         } else if ("shuffle".equals(action)) {
             ok = link.sendCustomAction(CUSTOM_SHUFFLE, null);
-        } else if ("repeat".equals(action)) {
-            ok = link.sendCustomAction(CUSTOM_REPEAT, null);
         } else {
-            throw new HttpError(400, "unknown_action");
+            ok = link.sendCustomAction(CUSTOM_REPEAT, null);
         }
         if (!ok) throw new HttpError(503, "player_unavailable");
     }
 
-    private void setDar(Map<String, Object> request) throws HttpError {
-        boolean hasEnabled = request.containsKey("enabled");
-        boolean hasOption = request.containsKey("option");
-        if (!hasEnabled && !hasOption) throw new HttpError(400, "missing_fields");
-        Boolean enabled = null;
-        Long option = null;
-        if (hasEnabled) {
-            enabled = booleanValue(request.get("enabled"));
-            if (enabled == null) throw new HttpError(400, "invalid_enabled");
+    private void setVolume(long value) throws HttpError {
+        AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (audio == null) throw new HttpError(503, "audio_unavailable");
+        int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        try {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC,
+                    (int) RemoteRules.clamp(value, 0L, max), 0);
+        } catch (SecurityException error) {
+            throw new HttpError(403, "volume_not_permitted");
         }
-        if (hasOption) {
-            option = numberValue(request.get("option"));
-            if (option == null) throw new HttpError(400, "invalid_option");
-        }
+    }
+
+    private void setDar(RemoteRules.Command command) throws HttpError {
         if (Build.VERSION.SDK_INT >= 23 && !Settings.System.canWrite(context)) {
             throw new HttpError(403, "write_settings_not_granted");
         }
         try {
             ContentResolver resolver = context.getContentResolver();
-            if (enabled != null) {
-                Settings.System.putInt(resolver, DAR_ENABLE, enabled.booleanValue() ? 1 : 0);
+            if (command.darEnabled != null) {
+                Settings.System.putInt(resolver, DAR_ENABLE,
+                        command.darEnabled.booleanValue() ? 1 : 0);
             }
-            if (option != null) {
-                Settings.System.putInt(resolver, DAR_OPTION, option.intValue());
+            if (command.darOption != null) {
+                Settings.System.putInt(resolver, DAR_OPTION, command.darOption.intValue());
             }
         } catch (SecurityException error) {
-            throw new HttpError(403, "write_settings_not_granted");
+            throw new HttpError(403, "write_settings_rejected");
+        } catch (IllegalArgumentException error) {
+            // Android refuses non-public System keys from apps targeting API 23+,
+            // even with WRITE_SETTINGS granted.
+            throw new HttpError(403, "write_settings_rejected");
         }
-    }
-
-    private String currentMediaIdString(PlayerLink link) {
-        MediaMetadata metadata = link.currentMetadata();
-        if (metadata == null) return null;
-        return metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
     }
 
     // ------------------------------------------------------------------ SSE
 
     private void serveEvents(Socket client, OutputStream out) throws IOException {
-        client.setSoTimeout(0);
-        StringBuilder head = new StringBuilder();
-        head.append("HTTP/1.1 200 OK\r\n");
-        head.append("Content-Type: text/event-stream\r\n");
-        head.append("Cache-Control: no-cache\r\n");
-        head.append("Connection: keep-alive\r\n\r\n");
-        out.write(head.toString().getBytes("UTF-8"));
-        out.flush();
-        SseClient sse = new SseClient(client, out);
-        synchronized (sseClients) {
+        SseClient sse = new SseClient(client);
+        long seen;
+        synchronized (sseLock) {
+            if (!running) return;
+            // Evict the oldest so that reconnects reclaim half-open sessions.
+            while (sseClients.size() >= MAX_SSE_CLIENTS) sseClients.remove(0).close();
             sseClients.add(sse);
+            seen = statusVersion;
+            sseLock.notifyAll();
         }
         try {
-            sse.sendEvent("status", buildStatusJson());
-            while (running && !client.isClosed()) {
-                Thread.sleep(SSE_HEARTBEAT_MS);
-                sse.sendRaw(": hb\n\n");
+            writeSse(client, out, "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: text/event-stream\r\n"
+                    + "Cache-Control: no-cache\r\n"
+                    + "Connection: keep-alive\r\n\r\n");
+            writeSse(client, out, "data: " + buildStatusJson() + "\n\n");
+            while (true) {
+                String next = null;
+                synchronized (sseLock) {
+                    long until = SystemClock.elapsedRealtime() + SSE_HEARTBEAT_MS;
+                    long wait = SSE_HEARTBEAT_MS;
+                    while (running && !sse.closed && seen == statusVersion && wait > 0L) {
+                        sseLock.wait(wait);
+                        wait = until - SystemClock.elapsedRealtime();
+                    }
+                    if (!running || sse.closed) break;
+                    if (seen != statusVersion) {
+                        seen = statusVersion;
+                        next = latestStatus;
+                    }
+                }
+                writeSse(client, out, next == null ? ": hb\n\n" : "data: " + next + "\n\n");
             }
-        } catch (Throwable ignored) {
+        } catch (IOException gone) {
+            // The client disconnected.
+        } catch (InterruptedException stopping) {
+            Thread.currentThread().interrupt();
         } finally {
-            synchronized (sseClients) {
+            synchronized (sseLock) {
                 sseClients.remove(sse);
             }
-            sse.close();
+        }
+    }
+
+    /** Only the client's own thread writes, so a stalled peer delays nobody else. */
+    private void writeSse(Socket client, OutputStream out, String text) throws IOException {
+        ScheduledFuture<?> timeout = deadline(client, SSE_WRITE_DEADLINE_MS);
+        try {
+            out.write(text.getBytes("UTF-8"));
+            out.flush();
+        } finally {
+            timeout.cancel(false);
         }
     }
 
     private void broadcastStatus() {
-        String json = buildStatusJson();
-        List<SseClient> snapshot;
-        synchronized (sseClients) {
-            snapshot = new ArrayList<SseClient>(sseClients);
+        synchronized (sseLock) {
+            if (sseClients.isEmpty()) return;
         }
-        for (SseClient client : snapshot) {
-            try {
-                client.sendEvent("status", json);
-            } catch (Throwable error) {
-                synchronized (sseClients) {
-                    sseClients.remove(client);
-                }
-                client.close();
-            }
+        String json = buildStatusJson();
+        synchronized (sseLock) {
+            latestStatus = json;
+            statusVersion++;
+            sseLock.notifyAll();
         }
     }
 
     private static final class SseClient {
         private final Socket socket;
-        private final OutputStream out;
+        volatile boolean closed;
 
-        SseClient(Socket socket, OutputStream out) {
+        SseClient(Socket socket) {
             this.socket = socket;
-            this.out = out;
-        }
-
-        synchronized void sendEvent(String event, String data) throws IOException {
-            sendRaw("event: " + event + "\ndata: " + data + "\n\n");
-        }
-
-        synchronized void sendRaw(String text) throws IOException {
-            out.write(text.getBytes("UTF-8"));
-            out.flush();
         }
 
         void close() {
-            try { socket.close(); } catch (IOException ignored) { }
+            closed = true;
+            closeQuietly(socket);
         }
     }
 
     // ---------------------------------------------------------------- status
 
     private String buildStatusJson() {
-        PlayerLink link = host.activeLink();
-        TrackInfo track = host.activeTrack();
+        String pkg = host.activePackage();
+        PlayerLink link = pkg == null ? null : host.link(pkg);
+        TrackInfo track = pkg == null ? null : host.track(pkg);
         MediaMetadata metadata = link == null ? null : link.currentMetadata();
         PlaybackState playback = link == null ? null : link.currentPlaybackState();
         boolean connected = link != null && link.isConnected();
 
         long mediaId = track == null ? -1L : track.mediaId;
+        String title = track == null ? null : track.title;
+        String artist = track == null ? null : track.artist;
+        String album = track == null ? null : track.album;
+        String albumArtist = track == null ? null : track.albumArtist;
+        long durationMs = track == null ? 0L : track.durationMs;
         if (metadata != null) {
-            String rawId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
-            if (rawId != null) {
-                try { mediaId = Long.parseLong(rawId); }
-                catch (NumberFormatException ignored) { }
+            long liveId = mediaId(metadata);
+            String liveTitle = metadata.getString(MediaMetadata.METADATA_KEY_TITLE);
+            // The cached TrackInfo (which carries the enriched album) may lag
+            // behind the session; never mix two tracks.
+            if (track == null || liveId != track.mediaId
+                    || (liveTitle != null && !liveTitle.equals(track.title))) {
+                title = liveTitle;
+                artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM);
+                albumArtist = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
             }
+            mediaId = liveId;
+            durationMs = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION);
         }
 
         StringBuilder json = new StringBuilder(512);
         json.append('{');
-        stringField(json, "player", host.activePackage());
+        stringField(json, "player", pkg);
         json.append(',');
         boolField(json, "connected", connected);
         json.append(',');
@@ -527,29 +651,28 @@ public final class RemoteServer {
         json.append(',');
         stringField(json, "stateName", stateName(state));
         json.append(',');
-        stringField(json, "title", track == null ? null : track.title);
+        stringField(json, "title", title);
         json.append(',');
-        stringField(json, "artist", track == null ? null : track.artist);
+        stringField(json, "artist", artist);
         json.append(',');
-        stringField(json, "album", track == null ? null : track.album);
+        stringField(json, "album", album);
         json.append(',');
-        stringField(json, "albumArtist", track == null ? null : track.albumArtist);
+        stringField(json, "albumArtist", albumArtist);
         json.append(',');
         numberField(json, "mediaId", mediaId);
         json.append(',');
-        numberField(json, "durationMs",
-                metadata != null ? metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
-                        : track == null ? 0L : track.durationMs);
+        numberField(json, "durationMs", durationMs);
         json.append(',');
-        numberField(json, "positionMs", playback == null ? 0L : playback.getPosition());
-        json.append(',');
-        numberField(json, "positionUpdateElapsedMs",
-                playback == null ? 0L : playback.getLastPositionUpdateTime());
+        float speed = playback == null ? 0f : RemoteRules.finite(playback.getPlaybackSpeed());
+        long position = playback == null ? 0L : RemoteRules.currentPosition(
+                playback.getPosition(), playback.getLastPositionUpdateTime(),
+                SystemClock.elapsedRealtime(), speed,
+                state == PlaybackState.STATE_PLAYING, durationMs);
+        numberField(json, "positionMs", position);
         json.append(',');
         numberField(json, "positionAtWallMs", System.currentTimeMillis());
         json.append(',');
-        json.append("\"speed\":");
-        json.append(playback == null ? 0f : playback.getPlaybackSpeed());
+        json.append("\"speed\":").append(speed);
         json.append(',');
         numberField(json, "trackNumber",
                 metadata != null ? metadata.getLong(MediaMetadata.METADATA_KEY_TRACK_NUMBER)
@@ -559,8 +682,11 @@ public final class RemoteServer {
                 metadata != null ? metadata.getLong(MediaMetadata.METADATA_KEY_NUM_TRACKS)
                         : 0L);
         json.append(',');
-        json.append("\"volume\":");
-        json.append(buildVolumeJson());
+        AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        json.append("\"volume\":").append(audio == null ? "null"
+                : Integer.toString(audio.getStreamVolume(AudioManager.STREAM_MUSIC)));
+        json.append(",\"volumeMax\":").append(audio == null ? "null"
+                : Integer.toString(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)));
         json.append(',');
         json.append("\"battery\":");
         json.append(buildBatteryJson());
@@ -570,20 +696,13 @@ public final class RemoteServer {
         json.append(dar == null ? "null" : dar);
         json.append(',');
         json.append("\"format\":");
-        String format = buildFormatJson(mediaId);
+        // Media ids only refer to MediaStore rows for AKMusic.
+        String format = Const.PKG_AKMUSIC.equals(pkg) ? buildFormatJson(mediaId) : null;
         json.append(format == null ? "null" : format);
         json.append(',');
         numberField(json, "serverTimeMs", System.currentTimeMillis());
         json.append('}');
         return json.toString();
-    }
-
-    private String buildVolumeJson() {
-        AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-        if (audio == null) return "null";
-        int current = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-        int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        return "{\"current\":" + current + ",\"max\":" + max + "}";
     }
 
     private String buildBatteryJson() {
@@ -619,40 +738,35 @@ public final class RemoteServer {
     // ------------------------------------------------------------- album art
 
     private byte[] currentArt() {
-        PlayerLink link = host.activeLink();
-        if (link == null) return null;
-        MediaMetadata metadata = link.currentMetadata();
+        String pkg = host.activePackage();
+        PlayerLink link = pkg == null ? null : host.link(pkg);
+        MediaMetadata metadata = link == null ? null : link.currentMetadata();
         if (metadata == null) return null;
-        long mediaId = -1L;
-        String rawId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
-        if (rawId != null) {
-            try { mediaId = Long.parseLong(rawId); }
-            catch (NumberFormatException ignored) { }
-        }
-        synchronized (this) {
-            if (artBytes != null && mediaId == artMediaId) return artBytes;
-        }
         Bitmap bitmap = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
         if (bitmap == null) return null;
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 85, bytes)) return null;
-            byte[] result = bytes.toByteArray();
-            synchronized (this) {
-                artMediaId = mediaId;
-                artBytes = result;
-            }
-            return result;
+            return bytes.toByteArray();
         } catch (Throwable error) {
             return null;
         }
+    }
+
+    private static long mediaId(MediaMetadata metadata) {
+        String raw = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
+        if (raw != null) {
+            try { return Long.parseLong(raw); }
+            catch (NumberFormatException ignored) { }
+        }
+        return -1L;
     }
 
     // ---------------------------------------------------------------- format
 
     private String buildFormatJson(long mediaId) {
         if (mediaId <= 0L) return null;
-        synchronized (this) {
+        synchronized (formatLock) {
             if (mediaId == formatMediaId) return formatJson;
         }
         String result = null;
@@ -691,9 +805,12 @@ public final class RemoteServer {
                 extractor.release();
             }
         }
-        synchronized (this) {
-            formatMediaId = mediaId;
-            formatJson = result;
+        // Failures are not cached: storage permission may be granted later.
+        if (result != null) {
+            synchronized (formatLock) {
+                formatMediaId = mediaId;
+                formatJson = result;
+            }
         }
         return result;
     }
@@ -759,22 +876,21 @@ public final class RemoteServer {
     private String buildPlaylistsJson() {
         long currentMediaId = -1L;
         long numTracks = 0L;
-        PlayerLink link = host.activeLink();
-        if (link != null) {
+        String pkg = host.activePackage();
+        PlayerLink link = pkg == null ? null : host.link(pkg);
+        if (link != null && Const.PKG_AKMUSIC.equals(pkg)) {
             MediaMetadata metadata = link.currentMetadata();
             if (metadata != null) {
-                String rawId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
-                if (rawId != null) {
-                    try { currentMediaId = Long.parseLong(rawId); }
-                    catch (NumberFormatException ignored) { }
-                }
+                currentMediaId = mediaId(metadata);
                 numTracks = metadata.getLong(MediaMetadata.METADATA_KEY_NUM_TRACKS);
             }
         }
         StringBuilder json = new StringBuilder();
         json.append("{\"playlists\":[");
-        long currentPlaylistId = -1L;
-        int matchCount = 0;
+        List<Long> ids = new ArrayList<Long>();
+        List<List<Long>> members = new ArrayList<List<Long>>();
+        // Uniqueness cannot be claimed when any playlist could not be read.
+        boolean complete = true;
         Cursor cursor = null;
         try {
             cursor = context.getContentResolver().query(
@@ -782,43 +898,42 @@ public final class RemoteServer {
                     new String[] {MediaStore.Audio.Playlists._ID,
                             MediaStore.Audio.Playlists.NAME},
                     null, null, MediaStore.Audio.Playlists.NAME);
-            boolean first = true;
             while (cursor != null && cursor.moveToNext()) {
                 long id = cursor.getLong(0);
                 String name = cursor.getString(1);
                 List<Long> memberIds = playlistMemberIds(id);
-                boolean containsCurrent = currentMediaId > 0L
-                        && memberIds.contains(Long.valueOf(currentMediaId));
-                boolean candidate = numTracks > 0L && memberIds.size() == numTracks
-                        && containsCurrent;
-                if (candidate) {
-                    matchCount++;
-                    currentPlaylistId = id;
+                if (memberIds == null) {
+                    complete = false;
+                    memberIds = new ArrayList<Long>();
                 }
-                if (!first) json.append(',');
-                first = false;
+                if (!ids.isEmpty()) json.append(',');
+                ids.add(Long.valueOf(id));
+                members.add(memberIds);
                 json.append("{\"id\":").append(id);
                 json.append(",\"name\":");
                 appendJsonString(json, name);
                 json.append(",\"trackCount\":").append(memberIds.size());
-                json.append(",\"containsCurrentTrack\":").append(containsCurrent);
+                json.append(",\"containsCurrentTrack\":").append(currentMediaId > 0L
+                        && memberIds.contains(Long.valueOf(currentMediaId)));
                 json.append('}');
             }
         } catch (Throwable error) {
+            complete = false;
             Log.w(Const.TAG, "RemoteServer playlist query failed", error);
         } finally {
             if (cursor != null) cursor.close();
         }
         json.append(']');
-        // Only claim a current context when exactly one playlist matches both
-        // the session track count and current track membership.
-        if (matchCount == 1) {
-            json.append(",\"currentPlaylistId\":").append(currentPlaylistId);
+        long current = complete
+                ? RemoteRules.currentPlaylist(ids, members, currentMediaId, numTracks) : -1L;
+        if (current >= 0L) {
+            json.append(",\"currentPlaylistId\":").append(current);
         }
         json.append('}');
         return json.toString();
     }
 
+    /** Returns null when the members cannot be read. */
     private List<Long> playlistMemberIds(long playlistId) {
         List<Long> result = new ArrayList<Long>();
         Cursor cursor = null;
@@ -828,11 +943,13 @@ public final class RemoteServer {
             cursor = context.getContentResolver().query(uri,
                     new String[] {MediaStore.Audio.Playlists.Members.AUDIO_ID},
                     null, null, MediaStore.Audio.Playlists.Members.PLAY_ORDER);
-            while (cursor != null && cursor.moveToNext()) {
+            if (cursor == null) return null;
+            while (cursor.moveToNext()) {
                 result.add(Long.valueOf(cursor.getLong(0)));
             }
         } catch (Throwable error) {
             Log.w(Const.TAG, "RemoteServer member query failed", error);
+            return null;
         } finally {
             if (cursor != null) cursor.close();
         }
@@ -853,6 +970,7 @@ public final class RemoteServer {
         };
         Cursor cursor = null;
         boolean first = true;
+        int rowsStart = json.length();
         try {
             cursor = context.getContentResolver().query(uri, fullProjection, null, null,
                     MediaStore.Audio.Playlists.Members.PLAY_ORDER);
@@ -871,6 +989,9 @@ public final class RemoteServer {
                 cursor.close();
                 cursor = null;
             }
+            // Drop rows written before the failure so none is listed twice.
+            json.setLength(rowsStart);
+            first = true;
             try {
                 cursor = context.getContentResolver().query(uri,
                         new String[] {MediaStore.Audio.Playlists.Members.AUDIO_ID,
@@ -991,7 +1112,7 @@ public final class RemoteServer {
         return MessageDigest.isEqual(expected, actual);
     }
 
-    private static String readLine(InputStream in) throws IOException {
+    private static String readLine(InputStream in, int limit) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         int b;
         boolean any = false;
@@ -999,7 +1120,7 @@ public final class RemoteServer {
             any = true;
             if (b == '\n') break;
             buffer.write(b);
-            if (buffer.size() > MAX_HEADER_BYTES) throw new IOException("line too long");
+            if (buffer.size() > limit) throw new IOException("line too long");
         }
         if (!any) return null;
         byte[] bytes = buffer.toByteArray();
@@ -1010,12 +1131,15 @@ public final class RemoteServer {
 
     private static Map<String, String> readHeaders(InputStream in) throws IOException {
         Map<String, String> headers = new LinkedHashMap<String, String>();
+        int remaining = MAX_HEADER_BYTES;
         String line;
-        while ((line = readLine(in)) != null) {
+        while ((line = readLine(in, remaining)) != null) {
             if (line.length() == 0) return headers;
+            remaining -= line.length() + 2;
+            if (remaining <= 0) return null;
             int colon = line.indexOf(':');
             if (colon <= 0) return null;
-            headers.put(line.substring(0, colon).trim().toLowerCase(),
+            headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
                     line.substring(colon + 1).trim());
         }
         return null;
@@ -1044,6 +1168,7 @@ public final class RemoteServer {
             case 401: return "Unauthorized";
             case 403: return "Forbidden";
             case 404: return "Not Found";
+            case 409: return "Conflict";
             case 413: return "Payload Too Large";
             case 503: return "Service Unavailable";
             default: return "Internal Server Error";
@@ -1119,24 +1244,6 @@ public final class RemoteServer {
             case PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM: return "skipping_to_queue_item";
             default: return "none";
         }
-    }
-
-    private static Long numberValue(Object value) {
-        if (value instanceof Number) return Long.valueOf(((Number) value).longValue());
-        if (value instanceof String) {
-            try { return Long.valueOf(((String) value).trim()); }
-            catch (NumberFormatException ignored) { return null; }
-        }
-        return null;
-    }
-
-    private static Boolean booleanValue(Object value) {
-        if (value instanceof Boolean) return (Boolean) value;
-        if (value instanceof String) {
-            if ("true".equalsIgnoreCase((String) value)) return Boolean.TRUE;
-            if ("false".equalsIgnoreCase((String) value)) return Boolean.FALSE;
-        }
-        return null;
     }
 
     private static Long parseLongParam(String query, String name) {
