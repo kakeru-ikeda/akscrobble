@@ -10,6 +10,7 @@ import android.media.session.PlaybackState;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -41,6 +42,7 @@ public final class PlayerLink {
     private long nextAttemptAtElapsed;
     private MediaBrowser browser;
     private volatile MediaController controller;
+    private volatile int generation;
 
     private final MediaController.Callback controllerCallback =
             new MediaController.Callback() {
@@ -101,6 +103,11 @@ public final class PlayerLink {
 
     public String state() {
         return state;
+    }
+
+    /** 接続ごとに変わる番号。古いセッションへの応答の判定に使う。 */
+    public int generation() {
+        return generation;
     }
 
     // ---- Remote control surface (used by RemoteServer) ----
@@ -181,6 +188,14 @@ public final class PlayerLink {
         return true;
     }
 
+    public boolean sendCommand(String command, Bundle args, ResultReceiver receiver) {
+        MediaController current = controller;
+        if (current == null) return false;
+        try { current.sendCommand(command, args, receiver); }
+        catch (Throwable error) { return false; }
+        return true;
+    }
+
     private MediaController.TransportControls controls() {
         MediaController current = controller;
         if (current == null) return null;
@@ -217,6 +232,7 @@ public final class PlayerLink {
                                 controller = new MediaController(
                                         context, browser.getSessionToken());
                                 controller.registerCallback(controllerCallback, main);
+                                generation++;
                                 retryIndex = 0;
                                 nextAttemptAtElapsed = 0L;
                                 setState("connected");
@@ -275,6 +291,7 @@ public final class PlayerLink {
             try { controller.unregisterCallback(controllerCallback); }
             catch (Throwable ignored) { }
             controller = null;
+            generation++;
         }
         if (browser != null) {
             try { browser.disconnect(); }

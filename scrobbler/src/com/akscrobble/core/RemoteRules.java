@@ -12,6 +12,12 @@ public final class RemoteRules {
     public static final String EXTRA_JUMP_INDEX = "CONTROLL_ACTION_OPTON";
     public static final String DAR_ENABLE = "dar_enable";
     public static final String DAR_OPTION = "dar_option";
+    public static final String COMMAND_PREPARE = "CUSTOM_COMMAND_ACTION_PREPARE";
+    public static final String EXTRA_REPEAT = "CUSTOM_ACTION_PLAY_EXTRA_REPEAT";
+    public static final String EXTRA_SHUFFLE = "CUSTOM_ACTION_PLAY_EXTRA_SHUFFLE";
+    public static final String EXTRA_REMOTE_CONTROLLER = "CUSTOM_ACTION_PLAY_REMOTE_CONTROLLER";
+    public static final int SHUFFLE_OFF = 0, SHUFFLE_ON = 1;
+    public static final int REPEAT_OFF = 0, REPEAT_ONE = 1, REPEAT_ALL = 2;
 
     /** A validated /api/control request. When error is set nothing may run. */
     public static final class Command {
@@ -20,14 +26,16 @@ public final class RemoteRules {
         public final long value;
         public final Boolean darEnabled;
         public final Integer darOption;
+        public final Integer mode;
 
         private Command(String error, String action, long value,
-                Boolean darEnabled, Integer darOption) {
+                Boolean darEnabled, Integer darOption, Integer mode) {
             this.error = error;
             this.action = action;
             this.value = value;
             this.darEnabled = darEnabled;
             this.darOption = darOption;
+            this.mode = mode;
         }
     }
 
@@ -36,9 +44,20 @@ public final class RemoteRules {
         if (!(raw instanceof String)) return fail("missing_action");
         String action = (String) raw;
         if ("play".equals(action) || "pause".equals(action) || "next".equals(action)
-                || "prev".equals(action) || "shuffle".equals(action)
-                || "repeat".equals(action)) {
-            return new Command(null, action, 0L, null, null);
+                || "prev".equals(action)) {
+            return new Command(null, action, 0L, null, null, null);
+        }
+        if ("shuffle".equals(action) || "repeat".equals(action)) {
+            if (!request.containsKey("value")) {
+                return new Command(null, action, 0L, null, null, null);
+            }
+            Long value = finiteLong(request.get("value"));
+            if (value == null) return fail("invalid_value");
+            if (("shuffle".equals(action) && !validShuffle(value.longValue()))
+                    || ("repeat".equals(action) && !validRepeat(value.longValue()))) {
+                return fail("value_out_of_range");
+            }
+            return new Command(null, action, 0L, null, null, Integer.valueOf(value.intValue()));
         }
         if ("seek".equals(action) || "setVolume".equals(action)
                 || "jumpToIndex".equals(action)) {
@@ -48,7 +67,7 @@ public final class RemoteRules {
                     && (value.longValue() < 0L || value.longValue() > Integer.MAX_VALUE)) {
                 return fail("index_out_of_range");
             }
-            return new Command(null, action, value.longValue(), null, null);
+            return new Command(null, action, value.longValue(), null, null, null);
         }
         if ("setDar".equals(action)) {
             boolean hasEnabled = request.containsKey("darEnabled");
@@ -68,9 +87,56 @@ public final class RemoteRules {
                 }
                 option = Integer.valueOf(value.intValue());
             }
-            return new Command(null, action, 0L, enabled, option);
+            return new Command(null, action, 0L, enabled, option, null);
         }
         return fail("unknown_action");
+    }
+
+    /** True when value is a valid AKMusic shuffle mode (0 or 1). */
+    public static boolean validShuffle(long v) {
+        return v == SHUFFLE_OFF || v == SHUFFLE_ON;
+    }
+
+    /** True when value is a valid AKMusic repeat mode (0..2). */
+    public static boolean validRepeat(long v) {
+        return v >= REPEAT_OFF && v <= REPEAT_ALL;
+    }
+
+    /** Cycles shuffle mode: 0 -> 1 -> 0. */
+    public static int nextShuffle(int current) {
+        if (current == SHUFFLE_OFF) return SHUFFLE_ON;
+        if (current == SHUFFLE_ON) return SHUFFLE_OFF;
+        throw new IllegalArgumentException("invalid shuffle mode: " + current);
+    }
+
+    /** Cycles repeat mode: 0 (off) -> 2 (all) -> 1 (one) -> 0 (off). */
+    public static int nextRepeat(int current) {
+        if (current == REPEAT_OFF) return REPEAT_ALL;
+        if (current == REPEAT_ALL) return REPEAT_ONE;
+        if (current == REPEAT_ONE) return REPEAT_OFF;
+        throw new IllegalArgumentException("invalid repeat mode: " + current);
+    }
+
+    /** 古いセッションへの応答や、コマンドより前に出したクエリへの応答を捨てる。 */
+    public static boolean acceptModeReply(long queryId, long inFlightId,
+            int issuedGeneration, int currentGeneration,
+            long issuedStamp, long currentStamp) {
+        return queryId != 0L
+                && queryId == inFlightId
+                && issuedGeneration == currentGeneration
+                && issuedStamp == currentStamp;
+    }
+
+    /** Milliseconds remaining before a background query may start. */
+    public static long throttleDelay(long lastStartElapsed, long nowElapsed, long minIntervalMs) {
+        if (lastStartElapsed < 0L) return 0L;
+        return Math.max(0L, lastStartElapsed + minIntervalMs - nowElapsed);
+    }
+
+    /** True when the cached value has never been set or has exceeded maxAgeMs. */
+    public static boolean isStale(long atElapsed, long nowElapsed, long maxAgeMs) {
+        if (atElapsed < 0L) return true;
+        return nowElapsed - atElapsed > maxAgeMs;
     }
 
     /** A wrong volume is never rounded to the maximum; it is rejected. */
@@ -135,7 +201,7 @@ public final class RemoteRules {
     }
 
     private static Command fail(String error) {
-        return new Command(error, null, 0L, null, null);
+        return new Command(error, null, 0L, null, null, null);
     }
 
     private RemoteRules() {}

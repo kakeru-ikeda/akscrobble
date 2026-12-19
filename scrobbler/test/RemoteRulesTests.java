@@ -36,6 +36,70 @@ final class RemoteRulesTests {
         TestKit.eq("repeat action", "CUSTOM_ACTION_PLAY_REPEAT_MODE", RemoteRules.CUSTOM_REPEAT);
         TestKit.eq("DAR enable key", "dar_enable", RemoteRules.DAR_ENABLE);
         TestKit.eq("DAR option key", "dar_option", RemoteRules.DAR_OPTION);
+        TestKit.eq("prepare command", "CUSTOM_COMMAND_ACTION_PREPARE", RemoteRules.COMMAND_PREPARE);
+        TestKit.eq("repeat extra key", "CUSTOM_ACTION_PLAY_EXTRA_REPEAT", RemoteRules.EXTRA_REPEAT);
+        TestKit.eq("shuffle extra key", "CUSTOM_ACTION_PLAY_EXTRA_SHUFFLE",
+                RemoteRules.EXTRA_SHUFFLE);
+        TestKit.eq("remote controller extra key", "CUSTOM_ACTION_PLAY_REMOTE_CONTROLLER",
+                RemoteRules.EXTRA_REMOTE_CONTROLLER);
+
+        TestKit.eq("shuffle cycle without value has null mode", null,
+                parse("action", "shuffle").mode);
+        TestKit.eq("repeat explicit value", Integer.valueOf(2),
+                parse("action", "repeat", "value", Long.valueOf(2L)).mode);
+        TestKit.eq("shuffle explicit value", Integer.valueOf(1),
+                parse("action", "shuffle", "value", Long.valueOf(1L)).mode);
+        TestKit.eq("repeat value out of range", "value_out_of_range",
+                parse("action", "repeat", "value", Long.valueOf(3L)).error);
+        TestKit.eq("shuffle value out of range", "value_out_of_range",
+                parse("action", "shuffle", "value", Long.valueOf(-1L)).error);
+        TestKit.eq("shuffle NaN value", "invalid_value",
+                parse("action", "shuffle", "value", Double.valueOf(Double.NaN)).error);
+        TestKit.eq("repeat null value", "invalid_value",
+                parse("action", "repeat", "value", null).error);
+        TestKit.eq("repeat string value", "invalid_value",
+                parse("action", "repeat", "value", "1").error);
+
+        TestKit.eq("nextRepeat 0->2", Integer.valueOf(2),
+                Integer.valueOf(RemoteRules.nextRepeat(0)));
+        TestKit.eq("nextRepeat 2->1", Integer.valueOf(1),
+                Integer.valueOf(RemoteRules.nextRepeat(2)));
+        TestKit.eq("nextRepeat 1->0", Integer.valueOf(0),
+                Integer.valueOf(RemoteRules.nextRepeat(1)));
+        TestKit.eq("nextShuffle 0->1", Integer.valueOf(1),
+                Integer.valueOf(RemoteRules.nextShuffle(0)));
+        TestKit.eq("nextShuffle 1->0", Integer.valueOf(0),
+                Integer.valueOf(RemoteRules.nextShuffle(1)));
+
+        boolean nextRepeatThrew = false;
+        try {
+            RemoteRules.nextRepeat(3);
+        } catch (IllegalArgumentException expected) {
+            nextRepeatThrew = true;
+        }
+        TestKit.check("nextRepeat(3) throws IllegalArgumentException", nextRepeatThrew);
+
+        TestKit.check("acceptModeReply all match",
+                RemoteRules.acceptModeReply(5L, 5L, 2, 2, 10L, 10L));
+        TestKit.check("acceptModeReply rejects generation mismatch",
+                !RemoteRules.acceptModeReply(5L, 5L, 1, 2, 10L, 10L));
+        TestKit.check("acceptModeReply rejects stamp mismatch",
+                !RemoteRules.acceptModeReply(5L, 5L, 2, 2, 9L, 10L));
+        TestKit.check("acceptModeReply rejects id mismatch",
+                !RemoteRules.acceptModeReply(4L, 5L, 2, 2, 10L, 10L));
+        TestKit.check("acceptModeReply rejects zero id",
+                !RemoteRules.acceptModeReply(0L, 0L, 2, 2, 10L, 10L));
+
+        TestKit.eq("throttleDelay never started", Long.valueOf(0L),
+                Long.valueOf(RemoteRules.throttleDelay(-1L, 5000L, 1000L)));
+        TestKit.eq("throttleDelay remaining", Long.valueOf(500L),
+                Long.valueOf(RemoteRules.throttleDelay(4500L, 5000L, 1000L)));
+        TestKit.eq("throttleDelay elapsed", Long.valueOf(0L),
+                Long.valueOf(RemoteRules.throttleDelay(3000L, 5000L, 1000L)));
+
+        TestKit.check("isStale never set", RemoteRules.isStale(-1L, 10L, 3000L));
+        TestKit.check("isStale at boundary", !RemoteRules.isStale(1000L, 4000L, 3000L));
+        TestKit.check("isStale past boundary", RemoteRules.isStale(1000L, 4001L, 3000L));
 
         TestKit.eq("playing position advances", Long.valueOf(13000L), Long.valueOf(
                 RemoteRules.currentPosition(10000L, 100L, 3100L, 1f, true, 60000L)));
