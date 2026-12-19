@@ -109,9 +109,6 @@ public final class RemoteActivity extends Activity {
     private void addPermissionSection(LinearLayout body) {
         body.addView(Ui.section(this, Ui.s(this, Strings.REMOTE_SEC_PERMISSIONS)));
         LinearLayout list = Ui.list(this);
-        // Read-only: AOSP rejects DAR writes from non-privileged apps.
-        Ui.addRow(list, Ui.row(this, Ui.s(this, Strings.REMOTE_DAR_CONTROL),
-                Ui.s(this, Strings.REMOTE_DAR_UNAVAILABLE), null, null, null).view);
         batteryAction = action(Strings.REMOTE_EXCLUDE, new View.OnClickListener() {
             @Override public void onClick(View view) {
                 showResult(AppActions.requestBatteryExemption(RemoteActivity.this));

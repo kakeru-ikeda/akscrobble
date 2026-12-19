@@ -172,8 +172,6 @@ public final class Strings {
     public static final String REMOTE_ADDRESS = "remote.address";
     public static final String REMOTE_DISCONNECT = "remote.disconnect";
     public static final String REMOTE_SEC_PERMISSIONS = "remote.sec_permissions";
-    public static final String REMOTE_DAR_CONTROL = "remote.dar_control";
-    public static final String REMOTE_DAR_UNAVAILABLE = "remote.dar_unavailable";
     public static final String REMOTE_BATTERY = "remote.battery";
     public static final String REMOTE_EXCLUDED = "remote.excluded";
     public static final String REMOTE_NOT_EXCLUDED = "remote.not_excluded";
@@ -346,8 +344,6 @@ public final class Strings {
         {REMOTE_ADDRESS, "アドレス", "Address", "주소"},
         {REMOTE_DISCONNECT, "切断", "Disconnect", "연결 해제"},
         {REMOTE_SEC_PERMISSIONS, "権限", "Permissions", "권한"},
-        {REMOTE_DAR_CONTROL, "DAR 制御", "DAR control", "DAR 제어"},
-        {REMOTE_DAR_UNAVAILABLE, "利用不可（システム制限）", "Not available (system restriction)", "사용 불가 (시스템 제한)"},
         {REMOTE_BATTERY, "電池最適化", "Battery optimization", "배터리 최적화"},
         {REMOTE_EXCLUDED, "除外済み", "Excluded", "제외됨"},
         {REMOTE_NOT_EXCLUDED, "未除外", "Not excluded", "제외 안 됨"},
