@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/kakeru-ikeda/akscrobble/compare/v1.4.0...v1.4.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **remote:** ground format codec in file signature/MediaStore, add device identity to remote API ([#29](https://github.com/kakeru-ikeda/akscrobble/issues/29)) ([8a5b23d](https://github.com/kakeru-ikeda/akscrobble/commit/8a5b23dcfbdaba45d1ad5dc2ad0f4e8a08f6ee32))
+
 ## [1.4.0](https://github.com/kakeru-ikeda/akscrobble/compare/v1.3.0...v1.4.0) (2026-12-19)
 
 
