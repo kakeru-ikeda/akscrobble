@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.2](https://github.com/kakeru-ikeda/akscrobble/compare/v1.4.1...v1.4.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **remote:** set AKMusic shuffle/repeat modes with value extras and report them in status ([#32](https://github.com/kakeru-ikeda/akscrobble/issues/32)) ([d31545e](https://github.com/kakeru-ikeda/akscrobble/commit/d31545ea8e90fcd16dbd99b119f396c318aa324d))
+
 ## [1.4.1](https://github.com/kakeru-ikeda/akscrobble/compare/v1.4.0...v1.4.1) (2026-12-19)
 
 
